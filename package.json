@@ -1,7 +1,8 @@
 {
-  "name": "git-push",
+  "name": "github-push-manager",
   "version": "1.0.0",
-  "description": "",
+  "description": "Modern GitHub Push Manager for Windows",
+  "author": "GitHub Push Manager",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
@@ -37,7 +38,6 @@
     }
   },
   "keywords": [],
-  "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
