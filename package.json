@@ -1,6 +1,6 @@
 {
   "name": "github-push-manager",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Modern GitHub Push Manager for Windows",
   "author": "GitHub Push Manager",
   "main": "dist-electron/main.js",
@@ -10,7 +10,10 @@
     "start": "electron .",
     "dist": "npm run build && electron-builder --win",
     "dist:dir": "npm run build && electron-builder --dir",
-    "test": "node test/suite.js",
+    "test": "npm run build && npm run test:unit && npm run test:ui",
+    "test:unit": "node test/suite.js && node test/github.js",
+    "test:ui": "node test/ui.js",
+    "test:e2e": "node test/push.js",
     "preview": "vite preview"
   },
   "build": {

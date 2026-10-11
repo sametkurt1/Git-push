@@ -3,19 +3,47 @@ import fs from 'fs'
 import path from 'path'
 import { ActivityLog, AppSettings } from './types'
 
+const MAX_HISTORY = 200
+
 export class StoreService {
   private configPath: string
   private historyPath: string
   private settings: AppSettings
   private history: ActivityLog[] = []
+  private encryptionAvailable = false
 
   constructor() {
     const userData = app.getPath('userData')
     this.configPath = path.join(userData, 'config.json')
     this.historyPath = path.join(userData, 'history.json')
 
+    // safeStorage, app.whenReady() SONRASINDA kullanılabilir olur.
+    // Bu yüzden sınıfı modül yüklenirken değil, whenReady içinde oluşturuyoruz.
+    this.encryptionAvailable = false
+
     this.settings = this.loadSettings()
     this.history = this.loadHistory()
+  }
+
+  /**
+   * Electron main sürecinde app.whenReady() sonrası çağrılmalıdır.
+   * safeStorage'ı başlatır ve şifreli token'ı çözer.
+   */
+  public initializeEncryption(): void {
+    try {
+      this.encryptionAvailable = safeStorage.isEncryptionAvailable()
+    } catch {
+      this.encryptionAvailable = false
+    }
+
+    if (this.encryptionAvailable) {
+      // Şifreli token yeniden okunur
+      this.settings = this.loadSettings()
+    }
+  }
+
+  public isEncryptionAvailable(): boolean {
+    return this.encryptionAvailable
   }
 
   private getDefaultSettings(): AppSettings {
@@ -30,83 +58,111 @@ export class StoreService {
       openBrowserAfterPush: false,
       defaultCommitPrefix: 'Update',
       defaultVisibility: 'private',
+      oauthClientId: '',
+      disableWindowsCredentialManager: true,
     }
   }
 
   private loadSettings(): AppSettings {
     try {
-      if (fs.existsSync(this.configPath)) {
-        const raw = fs.readFileSync(this.configPath, 'utf8')
-        const data = JSON.parse(raw)
-        
-        let token = ''
-        if (data.encryptedToken && safeStorage.isEncryptionAvailable()) {
-          try {
-            const buffer = Buffer.from(data.encryptedToken, 'base64')
-            token = safeStorage.decryptString(buffer)
-          } catch (e) {
-            console.error('Failed to decrypt token:', e)
-          }
-        } else if (data.plainToken) {
-          token = data.plainToken
-        }
+      if (!fs.existsSync(this.configPath)) return this.getDefaultSettings()
 
-        return {
-          ...this.getDefaultSettings(),
-          ...data,
-          githubToken: token,
+      const raw = fs.readFileSync(this.configPath, 'utf8')
+      const data = JSON.parse(raw)
+
+      let token = ''
+      if (data.encryptedToken && this.encryptionAvailable) {
+        try {
+          const buffer = Buffer.from(data.encryptedToken, 'base64')
+          token = safeStorage.decryptString(buffer)
+        } catch (e) {
+          console.error('Token çözülemedi, kullanıcıdan tekrar giriş istenecek:', e)
+          token = ''
         }
+      } else if (data.plainToken) {
+        // Geriye dönük uyum: eski sürümlerden kalan düz metin token
+        token = data.plainToken
+      }
+
+      // encryptedToken / plainToken ASLA ayarlar nesnesine sızmamalı
+      const sanitized: Partial<AppSettings> = { ...data }
+      delete (sanitized as any).encryptedToken
+      delete (sanitized as any).plainToken
+
+      return {
+        ...this.getDefaultSettings(),
+        ...sanitized,
+        githubToken: token,
+        savedDirectories: Array.isArray(sanitized.savedDirectories) ? sanitized.savedDirectories : [],
+        customProjects: Array.isArray(sanitized.customProjects) ? sanitized.customProjects : [],
       }
     } catch (e) {
-      console.error('Error loading settings:', e)
+      console.error('Ayarlar okunamadı:', e)
+      return this.getDefaultSettings()
     }
-    return this.getDefaultSettings()
   }
 
   public saveSettings(newSettings: Partial<AppSettings>): AppSettings {
     this.settings = { ...this.settings, ...newSettings }
-    
+
     try {
-      const dataToSave: any = { ...this.settings }
-      
-      // Encrypt token securely using Windows DPAPI via Electron safeStorage
+      // Token'ı ASLA düz metin diske yazma
+      const dataToSave: Record<string, any> = { ...this.settings }
+      delete dataToSave.githubToken
+
       if (this.settings.githubToken) {
-        if (safeStorage.isEncryptionAvailable()) {
-          const encryptedBuffer = safeStorage.encryptString(this.settings.githubToken)
-          dataToSave.encryptedToken = encryptedBuffer.toString('base64')
-          delete dataToSave.githubToken
+        if (this.encryptionAvailable) {
+          const encrypted = safeStorage.encryptString(this.settings.githubToken)
+          dataToSave.encryptedToken = encrypted.toString('base64')
           delete dataToSave.plainToken
         } else {
-          // Fallback if safeStorage not available
-          dataToSave.plainToken = this.settings.githubToken
-          delete dataToSave.githubToken
+          // Son çare: DPAPI yoksa token saklanmaz (güvenlik > kalıcılık)
+          console.warn('safeStorage kullanılamıyor - GitHub tokenı kaydedilmedi.')
+          delete dataToSave.encryptedToken
+          delete dataToSave.plainToken
+          this.settings.githubToken = ''
         }
       } else {
         delete dataToSave.encryptedToken
         delete dataToSave.plainToken
-        delete dataToSave.githubToken
       }
 
-      fs.writeFileSync(this.configPath, JSON.stringify(dataToSave, null, 2), 'utf8')
+      this.writeAtomic(this.configPath, JSON.stringify(dataToSave, null, 2))
     } catch (e) {
-      console.error('Error saving settings:', e)
+      console.error('Ayarlar kaydedilemedi:', e)
     }
 
-    return this.settings
+    return this.getSettings()
+  }
+
+  private writeAtomic(filePath: string, contents: string): void {
+    try {
+      const tmp = `${filePath}.tmp`
+      fs.writeFileSync(tmp, contents, 'utf8')
+      fs.renameSync(tmp, filePath)
+    } catch (e) {
+      console.error(`Dosya yazılamadı (${filePath}):`, e)
+    }
   }
 
   public getSettings(): AppSettings {
-    return { ...this.settings }
+    // Shallow copy + array kopyaları
+    return {
+      ...this.settings,
+      savedDirectories: [...this.settings.savedDirectories],
+      customProjects: [...this.settings.customProjects],
+    }
   }
 
   private loadHistory(): ActivityLog[] {
     try {
       if (fs.existsSync(this.historyPath)) {
         const raw = fs.readFileSync(this.historyPath, 'utf8')
-        return JSON.parse(raw)
+        const parsed = JSON.parse(raw)
+        return Array.isArray(parsed) ? parsed : []
       }
     } catch (e) {
-      console.error('Error loading history:', e)
+      console.error('Geçmiş okunamadı:', e)
     }
     return []
   }
@@ -118,31 +174,21 @@ export class StoreService {
   public addHistory(log: Omit<ActivityLog, 'id' | 'timestamp'>): ActivityLog {
     const entry: ActivityLog = {
       ...log,
-      id: Math.random().toString(36).substring(2, 9),
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
       timestamp: Date.now(),
     }
 
     this.history.unshift(entry)
-    // Keep last 100 entries
-    if (this.history.length > 100) {
-      this.history = this.history.slice(0, 100)
+    if (this.history.length > MAX_HISTORY) {
+      this.history = this.history.slice(0, MAX_HISTORY)
     }
 
-    try {
-      fs.writeFileSync(this.historyPath, JSON.stringify(this.history, null, 2), 'utf8')
-    } catch (e) {
-      console.error('Error saving history:', e)
-    }
-
+    this.writeAtomic(this.historyPath, JSON.stringify(this.history, null, 2))
     return entry
   }
 
   public clearHistory(): void {
     this.history = []
-    try {
-      fs.writeFileSync(this.historyPath, JSON.stringify([], null, 2), 'utf8')
-    } catch (e) {
-      console.error('Error clearing history:', e)
-    }
+    this.writeAtomic(this.historyPath, JSON.stringify([], null, 2))
   }
 }

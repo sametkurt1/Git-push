@@ -1,6 +1,7 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, Menu } from 'electron'
 import path from 'path'
-import { spawn } from 'child_process'
+import fs from 'fs'
+import { spawn, execFile } from 'child_process'
 import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { StoreService } from './storeService'
@@ -9,25 +10,34 @@ import { GitHubUser, PushStepProgress, TechStack, CreateReleaseOptions } from '.
 
 let mainWindow: BrowserWindow | null = null
 
-const storeService = new StoreService()
-const gitService = new GitService(storeService.getSettings().gitPath)
-const githubService = new GitHubService()
-const projectScanner = new ProjectScanner(gitService, githubService)
+let storeService: StoreService
+let gitService: GitService
+let githubService: GitHubService
+let projectScanner: ProjectScanner
 
 let currentUser: GitHubUser | null = null
 
-async function initGitHubUser() {
-  const token = storeService.getSettings().githubToken
-  if (token) {
-    try {
-      currentUser = await githubService.verifyToken(token)
-    } catch (e) {
-      console.error('Initial GitHub verify failed:', e)
-      currentUser = null
+/** Aynı proje için eşzamanlı push engeli */
+const activePushes = new Map<string, Promise<unknown>>()
+
+// ==========================================
+// SINGLE INSTANCE
+// ==========================================
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
     }
-  }
+  })
 }
 
+// ==========================================
+// WINDOW
+// ==========================================
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -36,7 +46,8 @@ function createWindow() {
     minHeight: 640,
     backgroundColor: '#0b0f17',
     title: 'GitHub Push Manager',
-    frame: true, // Standard native Windows window with system title bar
+    show: false,
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -45,142 +56,585 @@ function createWindow() {
     },
   })
 
-  // In development, load vite dev server or dist in production
+  Menu.setApplicationMenu(null)
+  mainWindow.once('ready-to-show', () => mainWindow?.show())
+
+  // Renderer tarafı hata/console mesajlarını terminale yaz (hata ayıklama için)
+  mainWindow.webContents.on('console-message', (details) => {
+    const level = (details as any).level
+    const message = (details as any).message ?? String(details)
+    if (level >= 2) {
+      const line = (details as any).lineNumber
+      const sourceId = (details as any).sourceId
+      console.error(`[renderer] ${message}${sourceId ? ` (${sourceId}:${line})` : ''}`)
+    }
+  })
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('Renderer çöktü:', details.reason)
+  })
+
+  mainWindow.webContents.on('preload-error', (_event, preloadPath, error) => {
+    console.error('Preload hatası:', preloadPath, error.message)
+  })
+
   if (process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL)
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }
 
-  // Open external links in default OS browser
+  // Dış bağlantıları varsayılan tarayıcıda aç
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    openExternalSafely(url)
     return { action: 'deny' }
+  })
+
+  // Uygulama penceresinde gezinmeyi engelle (güvenlik)
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL
+    if (devUrl && url.startsWith(devUrl)) return
+    event.preventDefault()
+    openExternalSafely(url)
+  })
+
+  mainWindow.on('closed', () => {
+    mainWindow = null
   })
 }
 
+/**
+ * Yalnızca http/https şemalarına izin ver - javascript:, file: vb. engellenir
+ */
+function openExternalSafely(rawUrl: string): boolean {
+  try {
+    const url = String(rawUrl || '').trim()
+    if (!url) return false
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      console.warn('Engellenen dış bağlantı şeması:', parsed.protocol)
+      return false
+    }
+    shell.openExternal(parsed.toString())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Diskte kayıtlı Git yolu çalıştırılamıyorsa varsayılana döner.
+ * (Eski sürümler hatalı yolu doğrulamadığı için bu durum oluşabilirdi;
+ * bozuk yol tüm Git komutlarını çökertirdi.)
+ */
+async function repairGitPath(): Promise<void> {
+  const stored = storeService.getSettings().gitPath
+  if (!stored || stored === 'git') return
+  const { valid } = await gitService.validateGitPath(stored)
+  if (!valid) {
+    console.warn(`Kayıtlı Git yolu geçersiz ("${stored}") - varsayılana dönülüyor.`)
+    gitService.setGitPath('git')
+    storeService.saveSettings({ gitPath: 'git' })
+  }
+}
+
+// ==========================================
+// AUTH
+// ==========================================
+async function initGitHubUser(): Promise<boolean> {
+  let token = storeService.getSettings().githubToken
+  if (!token) {
+    try {
+      const systemToken = await gitService.getSystemGitHubToken()
+      if (systemToken) {
+        token = systemToken
+        storeService.saveSettings({ githubToken: systemToken })
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!token) {
+    currentUser = null
+    return false
+  }
+  try {
+    currentUser = await githubService.verifyToken(token)
+    return true
+  } catch (e) {
+    console.error('GitHub doğrulaması başarısız:', e)
+    currentUser = null
+    // Geçersiz tokenı temizle ki her taramada tekrar hata almayalım
+    if (String((e as any)?.message || '').includes('Geçersiz')) {
+      storeService.saveSettings({ githubToken: '' })
+    }
+    return false
+  }
+}
+
+// ==========================================
+// APP LIFECYCLE
+// ==========================================
 app.whenReady().then(async () => {
-  await initGitHubUser()
+  // safeStorage hazır olduktan SONRA StoreService oluşturulur
+  storeService = new StoreService()
+  storeService.initializeEncryption()
+
+  gitService = new GitService(storeService.getSettings().gitPath)
+  githubService = new GitHubService(storeService.getSettings().oauthClientId)
+  projectScanner = new ProjectScanner(gitService, githubService)
+
+  registerIpcHandlers()
+
+  // Kayıtlı Git yolu geçersizse (elle bozulmuş olabilir) varsayılana dön
+  repairGitPath()
+
+  // GitHub doğrulaması paralel yapılır - pencere hemen açılır
+  initGitHubUser().then((ok) => {
+    mainWindow?.webContents.send('github:user-changed', ok ? currentUser : null)
+  })
+
   createWindow()
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-    }
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit()
-  }
+  if (process.platform !== 'darwin') app.quit()
 })
 
 // ==========================================
 // IPC HANDLERS
 // ==========================================
-
-// 1. Git Installation Check
-ipcMain.handle('git:check-installed', async () => {
-  return await gitService.checkInstalled()
-})
-
-// 2. Select directory dialog
-ipcMain.handle('dialog:select-directory', async () => {
-  if (!mainWindow) return null
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: 'Projeler Klasörünü Seçin',
-    properties: ['openDirectory'],
-  })
-  if (result.canceled || result.filePaths.length === 0) {
-    return null
+function registerIpcHandlers() {
+  // Tüm handler'ları sarmalayıcıyla kaydet: reject yerine düzenli hata nesnesi döner,
+  // böylece renderer'da modalın donmasına neden olan unhandled rejection olmaz.
+  //
+  // DİKKAT: `fn` yalnızca renderer'ın gönderdiği argümanları alır; event nesnesi
+  // wrapper tarafından elenir. (Event'i de bekleyen bir handler yazılırsa argümanlar
+  // bir kayar ve hatalı değerlere ulaşır.)
+  const handle = <T>(
+    channel: string,
+    fn: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => Promise<T> | T
+  ): void => {
+    ipcMain.handle(channel, async (event, ...args) => {
+      try {
+        return await fn(event, ...args)
+      } catch (err: any) {
+        console.error(`[IPC] ${channel} hatası:`, err)
+        return {
+          __ipcError: true,
+          message: err?.message || 'Beklenmeyen bir hata oluştu.',
+          code: err?.code,
+        }
+      }
+    })
   }
-  return result.filePaths[0]
-})
 
-// 3. Scan directory
-ipcMain.handle('git:scan-directory', async (_, rootDir: string) => {
-  const token = storeService.getSettings().githubToken
-  return await projectScanner.scanDirectory(rootDir, currentUser, token)
-})
+  // ---- Git kurulumu ----
+  handle('git:check-installed', async () => await gitService.checkInstalled())
 
-// 4. Scan single project
-ipcMain.handle('git:scan-single-project', async (_, projectPath: string) => {
-  const token = storeService.getSettings().githubToken
-  return await projectScanner.scanSingleProject(projectPath, currentUser, token)
-})
+  // ---- Klasör seçimi ----
+  handle('dialog:select-directory', async () => {
+    if (!mainWindow) return null
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Projeler Klasörünü Seçin',
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
+  })
 
-// 5. Open Terminal in directory
-ipcMain.handle('shell:open-terminal', async (_, targetPath: string) => {
-  try {
-    // Attempt Windows Terminal (wt.exe) first
-    const wt = spawn('wt.exe', ['-d', targetPath], { detached: true, stdio: 'ignore' })
-    wt.unref()
-    wt.on('error', () => {
-      // Fallback to PowerShell
-      const ps = spawn('powershell.exe', ['-NoExit', '-Command', `Set-Location -LiteralPath '${targetPath.replace(/'/g, "''")}'`], {
+  // ---- Tarama ----
+  handle('git:scan-directory', async (_: unknown, rootDir: string, refreshRemote?: boolean) => {
+    if (!rootDir || typeof rootDir !== 'string') {
+      throw new Error('Geçersiz klasör yolu.')
+    }
+    const token = storeService.getSettings().githubToken
+    return await projectScanner.scanDirectory(rootDir, currentUser, token, { refreshRemote })
+  })
+
+  handle('git:scan-single-project', async (_: unknown, projectPath: string, refreshRemote?: boolean) => {
+    if (!projectPath || typeof projectPath !== 'string') {
+      throw new Error('Geçersiz proje yolu.')
+    }
+    const token = storeService.getSettings().githubToken
+    return await projectScanner.scanSingleProject(projectPath, currentUser, token, { refreshRemote })
+  })
+
+  // ---- Shell entegrasyonları ----
+  handle('shell:open-terminal', async (_: unknown, targetPath: string) => {
+    return await openTerminalIn(targetPath)
+  })
+
+  handle('shell:open-folder', async (_: unknown, targetPath: string) => {
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      throw new Error('Klasör bulunamadı.')
+    }
+    const result = await shell.openPath(targetPath)
+    if (result) throw new Error(result)
+    return true
+  })
+
+  handle('shell:open-external', async (_: unknown, url: string) => {
+    return openExternalSafely(url)
+  })
+
+  // ---- .gitignore işlemleri ----
+  handle('git:add-env-to-gitignore', (_: unknown, projectPath: string) => {
+    if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
+    const changed = gitService.addEnvToGitIgnore(projectPath)
+    storeService.addHistory({
+      projectName: path.basename(projectPath),
+      projectPath,
+      action: 'env_protected',
+      status: 'success',
+      details: changed
+        ? 'Hassas dosya kuralları .gitignore içine eklendi.'
+        : '.gitignore zaten hassas dosyaları içeriyordu.',
+    })
+    return true
+  })
+
+  handle('git:create-gitignore', (_: unknown, projectPath: string, techStack: TechStack) => {
+    if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
+    const template = gitService.getGitIgnoreTemplate(techStack || 'General')
+    // Var olan .gitignore ÜZERİNE YAZILMAZ, sadece eksik güvenlik kuralları eklenir
+    const created = gitService.writeGitIgnore(projectPath, template, false)
+    storeService.addHistory({
+      projectName: path.basename(projectPath),
+      projectPath,
+      action: 'gitignore_created',
+      status: 'success',
+      details: created
+        ? `${techStack} için standart .gitignore oluşturuldu.`
+        : 'Mevcut .gitignore korundu, eksik güvenlik kuralları eklendi.',
+    })
+    return true
+  })
+
+  handle('git:clean-oversized-files', async (_: unknown, projectPath: string) => {
+    if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
+    const res = await gitService.cleanOversizedFilesFromGit(projectPath)
+    storeService.addHistory({
+      projectName: path.basename(projectPath),
+      projectPath,
+      action: 'gitignore_created',
+      status: 'success',
+      details: '100 MB üzeri dosyalar Git indeksinden temizlendi ve .gitignore güncellendi.',
+    })
+    return res
+  })
+
+  // ---- Push ----
+  handle(
+    'git:push-project',
+    async (event: Electron.IpcMainInvokeEvent, projectPath: string, commitMessage: string) => {
+      return await runPush(event, projectPath, commitMessage)
+    }
+  )
+
+  // ---- Repo oluştur + ilk push ----
+  handle(
+    'git:init-and-create-repo',
+    async (
+      event: Electron.IpcMainInvokeEvent,
+      options: {
+        projectPath: string
+        repoName: string
+        description: string
+        isPrivate: boolean
+        createGitIgnore: boolean
+        techStack: TechStack
+        connectIfExists?: boolean
+      }
+    ) => {
+      return await runInitAndCreateRepo(event, options)
+    }
+  )
+
+  // ---- Remote bağla ----
+  handle(
+    'git:connect-remote',
+    async (
+      event: Electron.IpcMainInvokeEvent,
+      projectPath: string,
+      remoteUrl: string,
+      pushAfterConnect: boolean = true
+    ) => {
+      return await runConnectRemote(event, projectPath, remoteUrl, pushAfterConnect)
+    }
+  )
+
+  // ---- GitHub auth ----
+  handle('github:verify-token', async (_: unknown, token: string) => {
+    try {
+      const user = await githubService.verifyToken(token)
+      currentUser = user
+      storeService.saveSettings({ githubToken: token })
+      githubService.clearRepoCache()
+      mainWindow?.webContents.send('github:user-changed', user)
+      return { success: true, user }
+    } catch (err: any) {
+      return { success: false, error: err.message }
+    }
+  })
+
+  handle('github:detect-system-account', async () => {
+    try {
+      const systemToken = await gitService.getSystemGitHubToken()
+      if (!systemToken) {
+        return {
+          success: false,
+          error:
+            'Bilgisayarda kayıtlı GitHub oturumu bulunamadı (GitHub CLI "gh auth login" veya Git Credential Manager ile giriş yapın ya da Personal Access Token girin).',
+        }
+      }
+      const user = await githubService.verifyToken(systemToken)
+      currentUser = user
+      storeService.saveSettings({ githubToken: systemToken })
+      githubService.clearRepoCache()
+      mainWindow?.webContents.send('github:user-changed', user)
+      return { success: true, user }
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Sistem hesabı doğrulanamadı.' }
+    }
+  })
+
+  handle('github:start-device-flow', async () => {
+    try {
+      if (!githubService.hasClientId()) {
+        return {
+          success: false,
+          error:
+            'Tarayıcıyla oturum açma için OAuth Client ID gerekiyor. ' +
+            'Ayarlar > GitHub > OAuth Client ID alanını doldurun veya Personal Access Token kullanın.',
+        }
+      }
+      const result = await githubService.requestDeviceCode()
+      return { success: true, ...result }
+    } catch (err: any) {
+      return { success: false, error: err.message }
+    }
+  })
+
+  handle('github:poll-device-flow', async (_: unknown, deviceCode: string) => {
+    try {
+      const pollResult = await githubService.pollDeviceToken(deviceCode)
+      if (pollResult.status === 'success' && pollResult.token) {
+        const user = await githubService.verifyToken(pollResult.token)
+        currentUser = user
+        storeService.saveSettings({ githubToken: pollResult.token })
+        githubService.clearRepoCache()
+        mainWindow?.webContents.send('github:user-changed', user)
+        return { status: 'success', user }
+      }
+      return pollResult
+    } catch (err: any) {
+      return { status: 'error', error: err.message }
+    }
+  })
+
+  handle('github:disconnect', async () => {
+    currentUser = null
+    storeService.saveSettings({ githubToken: '' })
+    githubService.clearRepoCache()
+    mainWindow?.webContents.send('github:user-changed', null)
+    return true
+  })
+
+  handle('github:check-repo', async (_: unknown, owner: string, repo: string) => {
+    const token = storeService.getSettings().githubToken
+    return await githubService.checkRepoExistsCached(owner, repo, token)
+  })
+
+  handle('github:get-current-user', async () => currentUser)
+
+  // ---- Store ----
+  handle('store:get-settings', async () => storeService.getSettings())
+
+  handle('store:save-settings', async (_: unknown, newSettings: any) => {
+    if (!newSettings || typeof newSettings !== 'object') {
+      throw new Error('Geçersiz ayar verisi.')
+    }
+    // Token renderer'dan ASLA gönderilmez; sadece auth handler'ları yönetir
+    const safe: any = { ...newSettings }
+    delete safe.githubToken
+
+    if (typeof newSettings.gitPath === 'string' && newSettings.gitPath.trim()) {
+      const candidate = newSettings.gitPath.trim()
+      // checkInstalled() fallback yolları denediği için burada kullanılamaz;
+      // verilen yolun KENDİSİ çalışmalı.
+      const validation = await gitService.validateGitPath(candidate)
+      if (!validation.valid) {
+        throw new Error(
+          `Belirtilen Git yolu çalıştırılamıyor: "${candidate}". ` +
+            'Tam yolu girin (örn. C:\\Program Files\\Git\\cmd\\git.exe) veya varsayılan için "git" yazın.'
+        )
+      }
+      gitService.setGitPath(candidate)
+    }
+
+    if (typeof newSettings.oauthClientId === 'string') {
+      githubService.setClientId(newSettings.oauthClientId)
+    }
+
+    return storeService.saveSettings(safe)
+  })
+
+  handle('store:get-history', async () => storeService.getHistory())
+  handle('store:clear-history', async () => {
+    storeService.clearHistory()
+    return true
+  })
+
+  // ---- Release ----
+  handle('github:create-release', async (_: unknown, options: CreateReleaseOptions) => {
+    const token = storeService.getSettings().githubToken
+    if (!token) {
+      return { success: false, error: 'GitHub hesabınız bağlı değil. Lütfen Ayarlar\'dan giriş yapın.' }
+    }
+    try {
+      const release = await githubService.createRelease(token, options)
+      storeService.addHistory({
+        projectName: options.repo,
+        projectPath: options.projectPath || '',
+        action: 'release',
+        status: 'success',
+        details: `Release oluşturuldu: ${options.tagName} (${options.releaseType})`,
+      })
+      return { success: true, release }
+    } catch (err: any) {
+      return { success: false, error: err.message }
+    }
+  })
+
+  handle('github:list-releases', async (_: unknown, owner: string, repo: string) => {
+    const token = storeService.getSettings().githubToken
+    return await githubService.listReleases(token, owner, repo)
+  })
+
+  // ---- Git bilgileri ----
+  handle('git:get-tags', async (_: unknown, projectPath: string) => {
+    return await gitService.getTags(projectPath)
+  })
+
+  handle('git:get-recent-commits', async (_: unknown, projectPath: string, count: number) => {
+    return await gitService.getRecentCommits(projectPath, count)
+  })
+}
+
+// ==========================================
+// İŞ YÜKÜTLERİ
+// ==========================================
+async function openTerminalIn(targetPath: string): Promise<boolean> {
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    throw new Error('Klasör bulunamadı.')
+  }
+
+  // 1) Windows Terminal (wt.exe)
+  const wtAvailable = await commandExists('wt.exe')
+  if (wtAvailable) {
+    try {
+      const child = spawn('wt.exe', ['-d', targetPath], {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
       })
-      ps.unref()
-    })
-    return true
-  } catch (err) {
-    const ps = spawn('powershell.exe', ['-NoExit', '-Command', `Set-Location -LiteralPath '${targetPath.replace(/'/g, "''")}'`], {
-      detached: true,
-      stdio: 'ignore',
-    })
+      let spawnFailed = false
+      child.on('error', () => {
+        spawnFailed = true
+      })
+      child.unref()
+      // Spawn hatası bir sonraki tick'te gelir; kısa bir gecikme ile kontrol et
+      await new Promise((r) => setTimeout(r, 150))
+      if (!spawnFailed) return true
+    } catch {
+      // PowerShell'e düş
+    }
+  }
+
+  // 2) PowerShell
+  try {
+    const ps = spawn(
+      'powershell.exe',
+      ['-NoExit', '-Command', `Set-Location -LiteralPath ${quotePs(targetPath)}`],
+      { detached: true, stdio: 'ignore', windowsHide: true }
+    )
     ps.unref()
     return true
+  } catch {
+    throw new Error('Terminal açılamadı. Windows Terminal veya PowerShell bulunamadı.')
   }
-})
+}
 
-// 6. Open Folder in Explorer
-ipcMain.handle('shell:open-folder', async (_, targetPath: string) => {
-  return await shell.openPath(targetPath)
-})
+function quotePs(value: string): string {
+  return `'${String(value).replace(/'/g, "''")}'`
+}
 
-// 7. Open external URL
-ipcMain.handle('shell:open-external', async (_, url: string) => {
-  return await shell.openExternal(url)
-})
-
-// 8. Add .env to .gitignore
-ipcMain.handle('git:add-env-to-gitignore', async (_, projectPath: string) => {
-  gitService.addEnvToGitIgnore(projectPath)
-  storeService.addHistory({
-    projectName: path.basename(projectPath),
-    projectPath,
-    action: 'env_protected',
-    status: 'success',
-    details: '.env dosyaları .gitignore içine güvenli şekilde eklendi.',
+function commandExists(command: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      execFile('where.exe', [command], { windowsHide: true, timeout: 4000 }, (err) => {
+        resolve(!err)
+      })
+    } catch {
+      resolve(false)
+    }
   })
-  return true
-})
+}
 
-// 9. Create standard .gitignore
-ipcMain.handle('git:create-gitignore', async (_, projectPath: string, techStack: TechStack) => {
-  const template = gitService.getGitIgnoreTemplate(techStack)
-  gitService.writeGitIgnore(projectPath, template)
-  storeService.addHistory({
-    projectName: path.basename(projectPath),
-    projectPath,
-    action: 'gitignore_created',
-    status: 'success',
-    details: `${techStack} için standart .gitignore oluşturuldu.`,
-  })
-  return true
-})
+/**
+ * Push işlemi. Eşzamanlı push'ları engeller ve hataları düzenli döndürür.
+ */
+async function runPush(
+  event: Electron.IpcMainInvokeEvent,
+  projectPath: string,
+  commitMessage: string
+) {
+  if (!projectPath || !fs.existsSync(projectPath)) {
+    throw new Error('Proje klasörü bulunamadı.')
+  }
 
-// 10. Push Project with Real-time Progress
-ipcMain.handle('git:push-project', async (event, projectPath: string, commitMessage: string) => {
+  // Aynı proje için eşzamanlı push engeli
+  if (activePushes.has(projectPath)) {
+    return {
+      success: false,
+      error: {
+        title: 'İşlem Zaten Devam Ediyor',
+        message: 'Bu proje için zaten bir push işlemi çalışıyor. Lütfen bekleyin.',
+        suggestions: [],
+        rawStderr: '',
+      },
+    }
+  }
+
+  const task = performPush(event, projectPath, commitMessage)
+  activePushes.set(projectPath, task)
+  try {
+    return await task
+  } finally {
+    activePushes.delete(projectPath)
+  }
+}
+
+async function performPush(
+  event: Electron.IpcMainInvokeEvent,
+  projectPath: string,
+  commitMessage: string
+) {
   const sender = event.sender
   const sendProgress = (progress: PushStepProgress) => {
-    sender.send('push:progress', { projectPath, ...progress })
+    if (!sender.isDestroyed()) {
+      sender.send('push:progress', { projectPath, ...progress })
+    }
   }
 
   const projectName = path.basename(projectPath)
-  const token = storeService.getSettings().githubToken
+  const settings = storeService.getSettings()
+  const token = settings.githubToken
 
   try {
     sendProgress({
@@ -189,12 +643,55 @@ ipcMain.handle('git:push-project', async (event, projectPath: string, commitMess
       percent: 15,
     })
 
-    // 1. Check if git repo
     if (!gitService.isGitRepo(projectPath)) {
       throw new Error('Klasör bir Git repository değil.')
     }
 
-    // 2. Stage changes (git add .)
+    // 100 MB üzeri dosya kontrolü (GitHub push limit)
+    const oversized = await gitService.checkOversizedFiles(projectPath)
+    if (oversized.length > 0) {
+      const fileList = oversized
+        .slice(0, 3)
+        .map((f) => `• ${f.path} (${(f.size / (1024 * 1024)).toFixed(1)} MB)`)
+        .join('\n')
+      const moreCount = oversized.length > 3 ? `\n... ve ${oversized.length - 3} dosya daha` : ''
+      throw new Error(
+        `GitHub 100 MB üzeri dosyaları kabul etmez. Projenizde ${oversized.length} adet çok büyük dosya tespit edildi:\n${fileList}${moreCount}\n\nLütfen bu dosyaları .gitignore dosyasına ekleyin veya Git LFS kullanın.`
+      )
+    }
+
+    const remoteInfo = await gitService.getRemoteInfo(projectPath)
+    if (!remoteInfo.hasRemote) {
+      throw new Error(
+        'Bu projede GitHub bağlantısı (remote) yok. Önce "Bağla" veya "GITHUB REPOSITORY OLUŞTUR" butonunu kullanın.'
+      )
+    }
+
+    // Bozuk remote URL (boşluk veya %20 içeren) push'u imkânsız kılar.
+    // Düzeltme yalnızca KULLANICININ push eylemi sırasında yapılır - tarama sırasında
+    // asla .git/config değiştirilmez.
+    if (
+      remoteInfo.githubOwner &&
+      remoteInfo.githubRepo &&
+      (remoteInfo.remoteUrl?.includes(' ') || remoteInfo.remoteUrl?.includes('%20'))
+    ) {
+      const fixedUrl = `https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}.git`
+      await gitService.addRemote(projectPath, 'origin', fixedUrl)
+      sendProgress({
+        step: 'git_add',
+        message: 'Hatalı remote URL düzeltiliyor...',
+        percent: 35,
+      })
+      storeService.addHistory({
+        projectName,
+        projectPath,
+        action: 'connect_remote',
+        status: 'success',
+        details: `Hatalı remote URL düzeltildi: ${remoteInfo.remoteUrl} -> ${fixedUrl}`,
+      })
+    }
+
+    // 1) Sahneleme
     sendProgress({
       step: 'git_add',
       message: 'Değişiklikler sahneleniyor (git add .)...',
@@ -202,31 +699,63 @@ ipcMain.handle('git:push-project', async (event, projectPath: string, commitMess
     })
     await gitService.exec(['add', '.'], projectPath)
 
-    // 3. Commit
+    // 2) Yazar bilgisi
+    if (!currentUser && token) {
+      try {
+        currentUser = await githubService.verifyToken(token)
+      } catch {
+        // yok sayılabilir - ensureAuthorConfig yedeği devrede
+      }
+    }
+
+    // 3) Commit
     sendProgress({
       step: 'git_commit',
       message: 'Commit oluşturuluyor...',
       percent: 65,
     })
-    const msg = commitMessage?.trim() || `Update ${projectName}`
+
+    const msg = commitMessage?.trim() || `${settings.defaultCommitPrefix || 'Update'} ${projectName}`
+    const authorFlags = await gitService.ensureAuthorConfig(projectPath, {
+      name: currentUser?.name || currentUser?.login,
+      email: currentUser?.email || (currentUser ? `${currentUser.login}@users.noreply.github.com` : undefined),
+    })
+
+    let commitCreated = false
     try {
-      await gitService.exec(['commit', '-m', msg], projectPath)
+      await gitService.exec([...authorFlags, 'commit', '-m', msg], projectPath)
+      commitCreated = true
     } catch (commitErr: any) {
-      // If nothing to commit, that's okay, maybe already committed and ahead of remote
-      if (!commitErr.message.includes('nothing to commit')) {
-        throw commitErr
-      }
+      const lower = `${commitErr.stderr || ''}\n${commitErr.message || ''}`.toLowerCase()
+      const nothingToCommit =
+        lower.includes('nothing to commit') ||
+        lower.includes('working tree clean') ||
+        lower.includes('no changes added to commit')
+      if (!nothingToCommit) throw commitErr
     }
 
-    // 4. Push
+    // 4) Push
     sendProgress({
       step: 'git_push',
-      message: 'GitHub\'a gönderiliyor (git push)...',
+      message: "GitHub'a gönderiliyor (git push)...",
       percent: 85,
     })
 
     const branch = (await gitService.getBranch(projectPath)) || 'main'
-    await gitService.push(projectPath, 'origin', branch, token)
+    await gitService.push(
+      projectPath,
+      'origin',
+      branch,
+      token,
+      currentUser?.login,
+      (streamMsg, streamPct) => {
+        sendProgress({
+          step: 'git_push',
+          message: streamMsg,
+          percent: streamPct ?? 85,
+        })
+      }
+    )
 
     sendProgress({
       step: 'completed',
@@ -242,22 +771,20 @@ ipcMain.handle('git:push-project', async (event, projectPath: string, commitMess
       details: `"${msg}" commit mesajı ile pushlandı (${branch} branch).`,
     })
 
-    // If setting enabled, open browser
-    const settings = storeService.getSettings()
     if (settings.openBrowserAfterPush) {
-      const remoteInfo = await gitService.getRemoteInfo(projectPath)
-      if (remoteInfo.githubOwner && remoteInfo.githubRepo) {
-        shell.openExternal(`https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}`)
+      const info = await gitService.getRemoteInfo(projectPath)
+      if (info.githubOwner && info.githubRepo) {
+        openExternalSafely(`https://github.com/${info.githubOwner}/${gitService.sanitizeRepoName(info.githubRepo)}`)
       }
     }
 
-    return { success: true }
+    return { success: true, committed: commitCreated }
   } catch (err: any) {
     const formatted = gitService.formatGitError(err)
     sendProgress({
       step: 'error',
       message: formatted.message,
-      percent: 100,
+      percent: 0,
       rawOutput: formatted.rawStderr,
     })
 
@@ -269,262 +796,367 @@ ipcMain.handle('git:push-project', async (event, projectPath: string, commitMess
       details: formatted.message,
     })
 
+    return { success: false, error: formatted }
+  }
+}
+
+async function runInitAndCreateRepo(
+  event: Electron.IpcMainInvokeEvent,
+  options: {
+    projectPath: string
+    repoName: string
+    description: string
+    isPrivate: boolean
+    createGitIgnore: boolean
+    techStack: TechStack
+    connectIfExists?: boolean
+  }
+) {
+  const { projectPath, repoName, description, isPrivate, createGitIgnore, techStack, connectIfExists } = options
+
+  if (!projectPath || !fs.existsSync(projectPath)) {
+    throw new Error('Proje klasörü bulunamadı.')
+  }
+
+  const cleanRepoName = gitService.sanitizeRepoName(repoName)
+  const sender = event.sender
+  const sendProgress = (progress: PushStepProgress) => {
+    if (!sender.isDestroyed()) {
+      sender.send('push:progress', { projectPath, ...progress })
+    }
+  }
+
+  const token = storeService.getSettings().githubToken
+  if (!token) {
+    throw new Error('GitHub hesabınız bağlı değil. Lütfen önce Ayarlar\'dan GitHub Token girin.')
+  }
+
+  if (!currentUser) {
+    try {
+      currentUser = await githubService.verifyToken(token)
+    } catch (err: any) {
+      console.error('Token doğrulanamadı:', err)
+      throw new Error('GitHub tokenınız doğrulanamadı. Ayarlar\'dan tekrar bağlanın.')
+    }
+  }
+
+  const userLogin = currentUser!.login
+
+  try {
+    sendProgress({
+      step: 'validating',
+      message: 'Yerel dosyalar ve güvenlik kontrolleri yapılıyor...',
+      percent: 15,
+    })
+
+    // 1) Yerel depo ve .gitignore hazırlığı
+    if (!gitService.isGitRepo(projectPath)) {
+      await gitService.initRepo(projectPath)
+    }
+    // SADECE commit yokken branch'i main yap (kullanıcının develop/master dalı korunur)
+    await gitService.ensureMainBranch(projectPath)
+
+    if (createGitIgnore && !gitService.hasGitIgnore(projectPath)) {
+      gitService.writeGitIgnore(projectPath, gitService.getGitIgnoreTemplate(techStack || 'General'), true)
+    }
+
+    // 2) 100 MB üzeri dosya kontrolü - GitHub'da boş repo açılmadan ÖNCE yakala!
+    const oversized = await gitService.checkOversizedFiles(projectPath)
+    if (oversized.length > 0) {
+      const fileList = oversized
+        .slice(0, 3)
+        .map((f) => `• ${f.path} (${(f.size / (1024 * 1024)).toFixed(1)} MB)`)
+        .join('\n')
+      const moreCount = oversized.length > 3 ? `\n... ve ${oversized.length - 3} dosya daha` : ''
+      throw new Error(
+        `GitHub 100 MB üzeri dosyaları kabul etmez. Projenizde ${oversized.length} adet çok büyük dosya tespit edildi:\n${fileList}${moreCount}\n\nLütfen bu dosyaları .gitignore dosyasına ekleyin veya Git LFS kullanın.`
+      )
+    }
+
+    sendProgress({
+      step: 'validating',
+      message: 'GitHub repository durumu kontrol ediliyor...',
+      percent: 25,
+    })
+
+    let cloneUrl = ''
+    let repoHtmlUrl = ''
+
+    const existingCheck = await githubService.checkRepoExists(userLogin, cleanRepoName, token)
+
+    if (existingCheck.exists === true) {
+      if (!connectIfExists) {
+        throw new Error(`ALREADY_EXISTS:${userLogin}/${cleanRepoName}`)
+      }
+      cloneUrl = existingCheck.cloneUrl || `https://github.com/${userLogin}/${cleanRepoName}.git`
+      repoHtmlUrl = existingCheck.htmlUrl || `https://github.com/${userLogin}/${cleanRepoName}`
+    } else {
+      try {
+        const createdRepo = await githubService.createRepository(token, {
+          name: cleanRepoName,
+          description,
+          private: isPrivate,
+        })
+        cloneUrl = createdRepo.cloneUrl || `https://github.com/${userLogin}/${cleanRepoName}.git`
+        repoHtmlUrl = createdRepo.htmlUrl || `https://github.com/${userLogin}/${cleanRepoName}`
+      } catch (createErr: any) {
+        const errMsg = createErr.message || ''
+        if (errMsg.startsWith('REPO_EXISTS')) {
+          if (!connectIfExists) {
+            throw new Error(`ALREADY_EXISTS:${userLogin}/${cleanRepoName}`)
+          }
+          cloneUrl = `https://github.com/${userLogin}/${cleanRepoName}.git`
+          repoHtmlUrl = `https://github.com/${userLogin}/${cleanRepoName}`
+        } else {
+          throw createErr
+        }
+      }
+    }
+
+    // Yerel depoyu remote ile bağla
+    sendProgress({
+      step: 'git_add',
+      message: 'Yerel Git deposu yapılandırılıyor...',
+      percent: 45,
+    })
+
+    // Boş klasörde en az bir dosya olsun
+    const hasCommits = await gitService.hasAnyCommits(projectPath)
+    const currentStatus = await gitService.getStatus(projectPath)
+    if (!hasCommits && currentStatus.length === 0) {
+      const readmePath = path.join(projectPath, 'README.md')
+      if (!fs.existsSync(readmePath)) {
+        fs.writeFileSync(
+          readmePath,
+          `# ${cleanRepoName}\n\n${description || 'Created with GitHub Push Manager'}\n`,
+          'utf8'
+        )
+      }
+    }
+
+    await gitService.addRemote(projectPath, 'origin', cloneUrl)
+
+    sendProgress({
+      step: 'git_commit',
+      message: 'İlk commit oluşturuluyor...',
+      percent: 65,
+    })
+
+    await gitService.exec(['add', '.'], projectPath)
+
+    const authorFlags = await gitService.ensureAuthorConfig(projectPath, {
+      name: currentUser!.name || currentUser!.login,
+      email:
+        currentUser!.email || `${currentUser!.login}@users.noreply.github.com`,
+    })
+
+    try {
+      await gitService.exec([...authorFlags, 'commit', '-m', 'Initial commit'], projectPath)
+    } catch {
+      const hasCommitsAfter = await gitService.hasAnyCommits(projectPath)
+      if (!hasCommitsAfter) {
+        await gitService.exec([...authorFlags, 'commit', '--allow-empty', '-m', 'Initial commit'], projectPath)
+      }
+    }
+
+    sendProgress({
+      step: 'git_push',
+      message: "GitHub'a ilk push yapılıyor...",
+      percent: 80,
+    })
+
+    const branch = (await gitService.getBranch(projectPath)) || 'main'
+    await gitService.push(
+      projectPath,
+      'origin',
+      branch,
+      token,
+      userLogin,
+      (streamMsg, streamPct) => {
+        sendProgress({
+          step: 'git_push',
+          message: streamMsg,
+          percent: streamPct ?? 80,
+        })
+      }
+    )
+
+    sendProgress({
+      step: 'completed',
+      message: 'Repository oluşturuldu ve ilk push başarıyla tamamlandı!',
+      percent: 100,
+    })
+
+    storeService.addHistory({
+      projectName: cleanRepoName,
+      projectPath,
+      action: 'create_repo',
+      status: 'success',
+      details: `GitHub'da ${isPrivate ? 'Private' : 'Public'} repository senkronize edildi (${repoHtmlUrl})`,
+    })
+
+    githubService.clearRepoCache()
+    return { success: true, repoUrl: repoHtmlUrl }
+  } catch (err: any) {
+    const isAlreadyExists = String(err.message || '').startsWith('ALREADY_EXISTS:')
+    const formatted = gitService.formatGitError(err)
+
+    sendProgress({
+      step: 'error',
+      message: isAlreadyExists ? err.message : formatted.message,
+      percent: 0,
+      rawOutput: formatted.rawStderr,
+    })
+
+    storeService.addHistory({
+      projectName: cleanRepoName,
+      projectPath,
+      action: 'create_repo',
+      status: 'failed',
+      details: formatted.message,
+    })
+
     return {
       success: false,
       error: formatted,
+      rawMessage: err.message,
     }
   }
-})
+}
 
-// 11. Init and Create Repository on GitHub (Scenario 13 & 15)
-ipcMain.handle(
-  'git:init-and-create-repo',
-  async (
-    event,
-    options: {
-      projectPath: string
-      repoName: string
-      description: string
-      isPrivate: boolean
-      createGitIgnore: boolean
-      techStack: TechStack
-    }
-  ) => {
-    const { projectPath, repoName, description, isPrivate, createGitIgnore, techStack } = options
-    const sender = event.sender
-    const sendProgress = (progress: PushStepProgress) => {
+async function runConnectRemote(
+  event: Electron.IpcMainInvokeEvent,
+  projectPath: string,
+  remoteUrl: string,
+  pushAfterConnect: boolean = true
+) {
+  if (!projectPath || !fs.existsSync(projectPath)) {
+    throw new Error('Proje klasörü bulunamadı.')
+  }
+
+  const sender = event.sender
+  const projectName = path.basename(projectPath)
+  const sendProgress = (progress: PushStepProgress) => {
+    if (!sender.isDestroyed()) {
       sender.send('push:progress', { projectPath, ...progress })
     }
+  }
 
-    const token = storeService.getSettings().githubToken
-    if (!token) {
-      throw new Error('GitHub hesabınız bağlı değil. Lütfen önce Ayarlar\'dan GitHub Token girin.')
+  const cleanUrl = String(remoteUrl || '').trim()
+  if (!cleanUrl) {
+    throw new Error('Remote URL boş olamaz.')
+  }
+  if (!/^(https:\/\/|git@|ssh:\/\/|git:\/\/)/i.test(cleanUrl)) {
+    throw new Error(
+      'Geçersiz remote URL. Beklenen format: https://github.com/kullanici/proje.git veya git@github.com:kullanici/proje.git'
+    )
+  }
+
+  try {
+    if (!gitService.isGitRepo(projectPath)) {
+      await gitService.initRepo(projectPath)
     }
+    await gitService.addRemote(projectPath, 'origin', cleanUrl)
+    await gitService.ensureMainBranch(projectPath)
 
-    try {
-      sendProgress({
-        step: 'validating',
-        message: 'GitHub repository oluşturuluyor...',
-        percent: 20,
-      })
-
-      // 1. Check if repo already exists on GitHub
-      if (currentUser) {
-        const existCheck = await githubService.checkRepoExists(currentUser.login, repoName, token)
-        if (existCheck.exists) {
-          throw new Error(`ALREADY_EXISTS:${currentUser.login}/${repoName}`)
+    if (pushAfterConnect) {
+      const token = storeService.getSettings().githubToken
+      if (!currentUser && token) {
+        try {
+          currentUser = await githubService.verifyToken(token)
+        } catch {
+          // ignore
         }
       }
 
-      // 2. Create repo on GitHub
-      const createdRepo = await githubService.createRepository(token, {
-        name: repoName,
-        description,
-        private: isPrivate,
-      })
-
-      // 3. Initialize Git locally if not already git repo
       sendProgress({
-        step: 'git_add',
-        message: 'Yerel Git deposu hazırlanıyor...',
-        percent: 45,
+        step: 'validating',
+        message: 'Remote bağlandı, yerel değişiklikler hazırlanıyor...',
+        percent: 25,
       })
 
-      if (!gitService.isGitRepo(projectPath)) {
-        await gitService.initRepo(projectPath)
+      const oversized = await gitService.checkOversizedFiles(projectPath)
+      if (oversized.length > 0) {
+        const fileList = oversized
+          .slice(0, 3)
+          .map((f) => `• ${f.path} (${(f.size / (1024 * 1024)).toFixed(1)} MB)`)
+          .join('\n')
+        const moreCount = oversized.length > 3 ? `\n... ve ${oversized.length - 3} dosya daha` : ''
+        throw new Error(
+          `GitHub 100 MB üzeri dosyaları kabul etmez. Projenizde ${oversized.length} adet çok büyük dosya tespit edildi:\n${fileList}${moreCount}\n\nLütfen bu dosyaları .gitignore dosyasına ekleyin veya Git LFS kullanın.`
+        )
       }
 
-      // 4. Create .gitignore if requested and missing
-      if (createGitIgnore && !gitService.hasGitIgnore(projectPath)) {
-        const template = gitService.getGitIgnoreTemplate(techStack)
-        gitService.writeGitIgnore(projectPath, template)
-      }
-
-      // 5. Add remote origin
-      await gitService.addRemote(projectPath, 'origin', createdRepo.cloneUrl)
-
-      // 6. Stage and commit
-      sendProgress({
-        step: 'git_commit',
-        message: 'İlk commit oluşturuluyor...',
-        percent: 70,
-      })
       await gitService.exec(['add', '.'], projectPath)
+      const authorFlags = await gitService.ensureAuthorConfig(projectPath, {
+        name: currentUser?.name || currentUser?.login,
+        email: currentUser?.email || (currentUser ? `${currentUser.login}@users.noreply.github.com` : undefined),
+      })
+
+      const message = `Initial commit for ${projectName}`
       try {
-        await gitService.exec(['commit', '-m', 'Initial commit'], projectPath)
+        await gitService.exec([...authorFlags, 'commit', '-m', message], projectPath)
       } catch {
-        // May already have commits if it was an existing local repo without remote
+        const hasCommits = await gitService.hasAnyCommits(projectPath)
+        if (!hasCommits) {
+          await gitService.exec([...authorFlags, 'commit', '--allow-empty', '-m', 'Initial commit'], projectPath)
+        }
       }
 
-      // 7. Push to GitHub
       sendProgress({
         step: 'git_push',
-        message: 'GitHub\'a ilk push yapılıyor...',
-        percent: 85,
+        message: "GitHub'a gönderiliyor...",
+        percent: 75,
       })
-      await gitService.exec(['branch', '-M', 'main'], projectPath)
-      await gitService.push(projectPath, 'origin', 'main', token)
+
+      const branch = (await gitService.getBranch(projectPath)) || 'main'
+      await gitService.push(
+        projectPath,
+        'origin',
+        branch,
+        token,
+        currentUser?.login,
+        (streamMsg, streamPct) => {
+          sendProgress({
+            step: 'git_push',
+            message: streamMsg,
+            percent: streamPct ?? 75,
+          })
+        }
+      )
 
       sendProgress({
         step: 'completed',
-        message: 'Repository oluşturuldu ve ilk push başarıyla tamamlandı!',
+        message: 'Bağlandı ve başarıyla pushlandı!',
         percent: 100,
       })
-
-      storeService.addHistory({
-        projectName: repoName,
-        projectPath,
-        action: 'create_repo',
-        status: 'success',
-        details: `GitHub'da ${isPrivate ? 'Private' : 'Public'} repository oluşturuldu (${createdRepo.htmlUrl})`,
-      })
-
-      return { success: true, repoUrl: createdRepo.htmlUrl }
-    } catch (err: any) {
-      const formatted = gitService.formatGitError(err)
-      sendProgress({
-        step: 'error',
-        message: err.message.startsWith('ALREADY_EXISTS:') ? err.message : formatted.message,
-        percent: 100,
-        rawOutput: formatted.rawStderr,
-      })
-
-      storeService.addHistory({
-        projectName: repoName,
-        projectPath,
-        action: 'create_repo',
-        status: 'failed',
-        details: err.message,
-      })
-
-      return {
-        success: false,
-        error: formatted,
-        rawMessage: err.message,
-      }
     }
-  }
-)
 
-// 12. Connect Remote to Existing Repo (Scenario 18 & 20)
-ipcMain.handle('git:connect-remote', async (_, projectPath: string, remoteUrl: string) => {
-  await gitService.addRemote(projectPath, 'origin', remoteUrl)
-  storeService.addHistory({
-    projectName: path.basename(projectPath),
-    projectPath,
-    action: 'connect_remote',
-    status: 'success',
-    details: `Remote bağlantısı güncellendi: ${remoteUrl}`,
-  })
-  return true
-})
-
-// 13. GitHub Auth Token Verification
-ipcMain.handle('github:verify-token', async (_, token: string) => {
-  try {
-    const user = await githubService.verifyToken(token)
-    currentUser = user
-    storeService.saveSettings({ githubToken: token })
-    return { success: true, user }
-  } catch (err: any) {
-    return { success: false, error: err.message }
-  }
-})
-
-// 14. GitHub Device Flow: Start
-ipcMain.handle('github:start-device-flow', async () => {
-  try {
-    const result = await githubService.requestDeviceCode()
-    return { success: true, ...result }
-  } catch (err: any) {
-    return { success: false, error: err.message }
-  }
-})
-
-// 15. GitHub Device Flow: Poll
-ipcMain.handle('github:poll-device-flow', async (_, deviceCode: string) => {
-  try {
-    const pollResult = await githubService.pollDeviceToken(deviceCode)
-    if (pollResult.status === 'success' && pollResult.token) {
-      const user = await githubService.verifyToken(pollResult.token)
-      currentUser = user
-      storeService.saveSettings({ githubToken: pollResult.token })
-      return { status: 'success', user }
-    }
-    return pollResult
-  } catch (err: any) {
-    return { status: 'error', error: err.message }
-  }
-})
-
-// 16. GitHub Disconnect
-ipcMain.handle('github:disconnect', async () => {
-  currentUser = null
-  storeService.saveSettings({ githubToken: '' })
-  return true
-})
-
-// 17. GitHub Check Repo Exists
-ipcMain.handle('github:check-repo', async (_, owner: string, repo: string) => {
-  const token = storeService.getSettings().githubToken
-  return await githubService.checkRepoExists(owner, repo, token)
-})
-
-// 18. App Settings & History
-ipcMain.handle('store:get-settings', async () => {
-  return storeService.getSettings()
-})
-
-ipcMain.handle('store:save-settings', async (_, newSettings) => {
-  if (newSettings.gitPath) {
-    gitService.setGitPath(newSettings.gitPath)
-  }
-  return storeService.saveSettings(newSettings)
-})
-
-ipcMain.handle('store:get-history', async () => {
-  return storeService.getHistory()
-})
-
-ipcMain.handle('store:clear-history', async () => {
-  storeService.clearHistory()
-  return true
-})
-
-// 19. Create GitHub Release
-ipcMain.handle('github:create-release', async (_, options: CreateReleaseOptions) => {
-  const token = storeService.getSettings().githubToken
-  if (!token) {
-    return { success: false, error: 'GitHub hesabınız bağlı değil. Lütfen Ayarlar\'dan giriş yapın.' }
-  }
-
-  try {
-    const release = await githubService.createRelease(token, options)
     storeService.addHistory({
-      projectName: options.repo,
-      projectPath: options.projectPath || '',
-      action: 'release',
+      projectName,
+      projectPath,
+      action: 'connect_remote',
       status: 'success',
-      details: `Release oluşturuldu: ${options.tagName} (${options.releaseType})`,
+      details: `Remote bağlantısı güncellendi: ${cleanUrl}${pushAfterConnect ? ' ve pushlandı' : ''}`,
     })
-    return { success: true, release }
+
+    githubService.clearRepoCache()
+    return { success: true, error: null }
   } catch (err: any) {
-    return { success: false, error: err.message }
+    const formatted = gitService.formatGitError(err)
+    sendProgress({
+      step: 'error',
+      message: formatted.message,
+      percent: 0,
+      rawOutput: formatted.rawStderr,
+    })
+    storeService.addHistory({
+      projectName,
+      projectPath,
+      action: 'connect_remote',
+      status: 'failed',
+      details: formatted.message,
+    })
+    return { success: false, error: formatted }
   }
-})
-
-// 20. List GitHub Releases
-ipcMain.handle('github:list-releases', async (_, owner: string, repo: string) => {
-  const token = storeService.getSettings().githubToken
-  return await githubService.listReleases(token, owner, repo)
-})
-
-// 21. Get Git Tags
-ipcMain.handle('git:get-tags', async (_, projectPath: string) => {
-  return await gitService.getTags(projectPath)
-})
-
-// 22. Get Recent Commits
-ipcMain.handle('git:get-recent-commits', async (_, projectPath: string, count: number) => {
-  return await gitService.getRecentCommits(projectPath, count)
-})
+}

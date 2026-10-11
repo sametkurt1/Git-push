@@ -1,14 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react'
-import {
-  FolderOpen,
-  Plus,
-  RefreshCw,
-  AlertTriangle,
-  FolderSearch,
-  Sparkles,
-  GitFork,
-  CheckCircle2,
-} from 'lucide-react'
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { FolderOpen, Plus, RefreshCw, AlertTriangle, FolderSearch, X, CheckCircle2 } from 'lucide-react'
 import {
   Project,
   GitHubUser,
@@ -29,31 +20,42 @@ import { SettingsModal } from './components/SettingsModal'
 import { NoGitModal } from './components/NoGitModal'
 import { CreateReleaseModal } from './components/CreateReleaseModal'
 
+const DEFAULT_SETTINGS: AppSettings = {
+  gitPath: 'git',
+  githubToken: '',
+  lastScannedDir: '',
+  savedDirectories: [],
+  customProjects: [],
+  autoScanOnStartup: true,
+  autoCheckIntervalMinutes: 5,
+  openBrowserAfterPush: false,
+  defaultCommitPrefix: 'Update',
+  defaultVisibility: 'private',
+  oauthClientId: '',
+  disableWindowsCredentialManager: true,
+}
+
+interface Toast {
+  id: number
+  kind: 'success' | 'error' | 'info'
+  message: string
+}
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [currentUser, setCurrentUser] = useState<GitHubUser | null>(null)
   const [currentDir, setCurrentDir] = useState<string>('')
   const [gitInfo, setGitInfo] = useState<GitInstallInfo | null>(null)
-  const [settings, setSettings] = useState<AppSettings>({
-    gitPath: 'git',
-    githubToken: '',
-    lastScannedDir: '',
-    savedDirectories: [],
-    customProjects: [],
-    autoScanOnStartup: true,
-    autoCheckIntervalMinutes: 5,
-    openBrowserAfterPush: false,
-    defaultCommitPrefix: 'Update',
-    defaultVisibility: 'private',
-  })
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS)
 
   const [isLoading, setIsLoading] = useState<boolean>(true)
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false)
   const [searchTerm, setSearchTerm] = useState<string>('')
   const [activeFilter, setActiveFilter] = useState<FilterType>('all')
   const [historyLogs, setHistoryLogs] = useState<ActivityLog[]>([])
+  const [toasts, setToasts] = useState<Toast[]>([])
 
-  // Active Modals
+  // Aktif Modallar
   const [activeCommitProject, setActiveCommitProject] = useState<Project | null>(null)
   const [activeCreateProject, setActiveCreateProject] = useState<Project | null>(null)
   const [activeConnectProject, setActiveConnectProject] = useState<Project | null>(null)
@@ -63,255 +65,463 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false)
   const [isNoGitOpen, setIsNoGitOpen] = useState<boolean>(false)
 
-  // Real-time Push Progress
+  // Gerçek Zamanlı Push İlerlemesi
   const [progressMap, setProgressMap] = useState<Record<string, PushStepProgress>>({})
 
-  // App Initialization
+  const toastSeq = useRef(0)
+  const mountedRef = useRef(true)
+
+  const showToast = useCallback((kind: Toast['kind'], message: string) => {
+    const id = ++toastSeq.current
+    setToasts((prev) => [...prev, { id, kind, message }])
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 6000)
+  }, [])
+
+  /** Push bittikten sonra ilerleme kaydını temizle */
+  const clearProgress = useCallback((projectPath: string) => {
+    setProgressMap((prev) => {
+      if (!prev[projectPath]) return prev
+      const next = { ...prev }
+      delete next[projectPath]
+      return next
+    })
+  }, [])
+
+  /** Tek bir projenin taze verisini al ve listede güncelle (uzak referanslar dahil) */
+  const refreshProject = useCallback(
+    async (projectPath: string): Promise<Project | null> => {
+      try {
+        const refreshed = await window.electronAPI.scanSingleProject(projectPath, true)
+        setProjects((prev) => prev.map((p) => (p.path === refreshed.path ? refreshed : p)))
+        return refreshed
+      } catch (e) {
+        console.error('Proje yenilenemedi:', e)
+        return null
+      }
+    },
+    []
+  )
+
+  /** Açık olan tüm modalların gösterdiği proje nesnesini tazele */
+  const syncActiveProjects = useCallback((refreshed: Project | null) => {
+    if (!refreshed) return
+    setActiveCommitProject((prev) => (prev?.path === refreshed.path ? refreshed : prev))
+    setActiveCreateProject((prev) => (prev?.path === refreshed.path ? refreshed : prev))
+    setActiveConnectProject((prev) => (prev?.path === refreshed.path ? refreshed : prev))
+    setActiveReleaseProject((prev) => (prev?.path === refreshed.path ? refreshed : prev))
+  }, [])
+
+  const reloadHistory = useCallback(async () => {
+    try {
+      const logs = await window.electronAPI.getHistory()
+      if (mountedRef.current) setHistoryLogs(logs)
+    } catch (e) {
+      console.error('Geçmiş alınamadı:', e)
+    }
+  }, [])
+
+  // ---- Uygulama Başlangıcı ----
   useEffect(() => {
+    mountedRef.current = true
+    let cancelled = false
+
     async function init() {
       setIsLoading(true)
       try {
-        // 1. Check Git Installation
-        const git = await window.electronAPI.checkGitInstalled()
-        setGitInfo(git)
-        if (!git.installed) {
-          setIsNoGitOpen(true)
-        }
-
-        // 2. Load Settings & History
+        // 1. Ayar ve geçmiş
         const savedSettings = await window.electronAPI.getSettings()
-        setSettings(savedSettings)
+        if (cancelled) return
+        setSettings({ ...DEFAULT_SETTINGS, ...savedSettings })
 
-        const logs = await window.electronAPI.getHistory()
-        setHistoryLogs(logs)
+        // 2. Git kurulumu
+        const git = await window.electronAPI.checkGitInstalled()
+        if (cancelled) return
+        setGitInfo(git)
+        if (!git.installed) setIsNoGitOpen(true)
 
-        // 3. Verify GitHub Token if present
+        // 3. GitHub token doğrulaması (hata halinde da uygulamayı engellemez)
         if (savedSettings.githubToken) {
-          const authRes = await window.electronAPI.verifyToken(savedSettings.githubToken)
-          if (authRes.success && authRes.user) {
-            setCurrentUser(authRes.user)
+          try {
+            const user = await window.electronAPI.getCurrentUser()
+            if (user) setCurrentUser(user)
+          } catch {
+            // main process doğrulamayı kendisi yaptı; yoksay
           }
         }
 
-        // 4. Auto-scan last directory if available
+        const logs = await window.electronAPI.getHistory()
+        if (cancelled) return
+        setHistoryLogs(logs)
+
+        // 4. Son klasörü tara (refreshRemote=false: açılış hızlı olsun)
         if (savedSettings.autoScanOnStartup && savedSettings.lastScannedDir) {
           setCurrentDir(savedSettings.lastScannedDir)
-          const scanned = await window.electronAPI.scanDirectory(savedSettings.lastScannedDir)
-          setProjects(scanned)
+          try {
+            const scanned = await window.electronAPI.scanDirectory(
+              savedSettings.lastScannedDir,
+              false
+            )
+            if (!cancelled) setProjects(scanned)
+          } catch (e) {
+            console.error('Başlangıç taraması başarısız:', e)
+            showToast('error', 'Son kullanılan klasör taranamadı.')
+          }
         }
       } catch (err) {
-        console.error('Initialization error:', err)
+        console.error('Başlangıç hatası:', err)
+        showToast('error', 'Uygulama başlatılırken bir hata oluştu.')
       } finally {
-        setIsLoading(false)
+        if (!cancelled) setIsLoading(false)
       }
     }
 
     init()
 
-    // Subscribe to IPC push progress events
     const unsubscribeProgress = window.electronAPI.onPushProgress((data) => {
-      setProgressMap((prev) => ({
-        ...prev,
-        [data.projectPath]: data,
-      }))
+      setProgressMap((prev) => ({ ...prev, [data.projectPath]: data }))
+    })
+
+    const unsubscribeUser = window.electronAPI.onUserChanged((user) => {
+      setCurrentUser(user)
     })
 
     return () => {
+      cancelled = true
+      mountedRef.current = false
       unsubscribeProgress()
+      unsubscribeUser()
     }
-  }, [])
+  }, [showToast])
 
-  // Auto-scan interval (polite background scan as per #30: "sürekli Git komutu çalıştırıp sistemi yorma")
+  // ---- Arka plan taraması ----
   useEffect(() => {
     if (!currentDir) return
-
-    const intervalMinutes = Math.max(settings.autoCheckIntervalMinutes || 5, 2)
+    const minutes = Math.max(Number(settings.autoCheckIntervalMinutes) || 5, 2)
     const intervalId = setInterval(async () => {
-      // Quiet background refresh without full page loading spinner
       try {
-        const updated = await window.electronAPI.scanDirectory(currentDir)
-        setProjects(updated)
+        const updated = await window.electronAPI.scanDirectory(currentDir, true)
+        if (!mountedRef.current) return
+        setProjects((prev) => mergeProjects(prev, updated))
+        // Açık modal varsa onun projesini de tazele
+        setActiveCommitProject((prev) => (prev ? updated.find((p) => p.path === prev.path) || prev : prev))
       } catch (e) {
-        console.error('Background refresh failed:', e)
+        console.error('Arka plan taraması başarısız:', e)
       }
-    }, intervalMinutes * 60 * 1000)
+    }, minutes * 60 * 1000)
 
     return () => clearInterval(intervalId)
   }, [currentDir, settings.autoCheckIntervalMinutes])
 
-  // Select directory via native folder dialog
-  const handleSelectDirectory = async () => {
-    const selected = await window.electronAPI.selectDirectory()
-    if (!selected) return
-
-    setIsRefreshing(true)
+  // ---- Klasör seçimi ----
+  const handleSelectDirectory = useCallback(async () => {
     try {
+      const selected = await window.electronAPI.selectDirectory()
+      if (!selected) return
+
+      setIsRefreshing(true)
       setCurrentDir(selected)
-      await window.electronAPI.saveSettings({ lastScannedDir: selected })
-      const scanned = await window.electronAPI.scanDirectory(selected)
+      const saved = await window.electronAPI.saveSettings({ lastScannedDir: selected })
+      setSettings(saved)
+
+      // Kullanıcı bilerek taradı: uzak referansları tazele
+      const scanned = await window.electronAPI.scanDirectory(selected, true)
+      if (!mountedRef.current) return
       setProjects(scanned)
+      if (scanned.length === 0) {
+        showToast('info', 'Bu klasörde proje bulunamadı.')
+      }
+    } catch (err: any) {
+      showToast('error', err?.message || 'Klasör taranamadı.')
     } finally {
-      setIsRefreshing(false)
+      if (mountedRef.current) setIsRefreshing(false)
     }
-  }
+  }, [showToast])
 
-  // Add single project via folder dialog
-  const handleAddSingleProject = async () => {
-    const selected = await window.electronAPI.selectDirectory()
-    if (!selected) return
-
-    setIsRefreshing(true)
+  // ---- Tek proje ekle ----
+  const handleAddSingleProject = useCallback(async () => {
     try {
-      const singleProj = await window.electronAPI.scanSingleProject(selected)
-      setProjects((prev) => {
-        const filtered = prev.filter((p) => p.path !== singleProj.path)
-        return [singleProj, ...filtered]
-      })
-    } finally {
-      setIsRefreshing(false)
-    }
-  }
+      const selected = await window.electronAPI.selectDirectory()
+      if (!selected) return
 
-  // Refresh current directory
-  const handleRefresh = async () => {
+      setIsRefreshing(true)
+      const singleProj = await window.electronAPI.scanSingleProject(selected, true)
+      if (!mountedRef.current) return
+      setProjects((prev) => [singleProj, ...prev.filter((p) => p.path !== singleProj.path)])
+
+      // Kalıcı olsun ki yenilemede kaybolmasın
+      const saved = await window.electronAPI.saveSettings({
+        customProjects: [...new Set([...settings.customProjects, selected])],
+      })
+      setSettings(saved)
+      showToast('success', `${singleProj.name} eklendi.`)
+    } catch (err: any) {
+      showToast('error', err?.message || 'Proje eklenemedi.')
+    } finally {
+      if (mountedRef.current) setIsRefreshing(false)
+    }
+  }, [settings.customProjects, showToast])
+
+  // ---- Yenileme ----
+  const handleRefresh = useCallback(async () => {
     if (!currentDir) {
-      handleSelectDirectory()
+      await handleSelectDirectory()
       return
     }
 
     setIsRefreshing(true)
     try {
-      const scanned = await window.electronAPI.scanDirectory(currentDir)
-      setProjects(scanned)
-      const logs = await window.electronAPI.getHistory()
-      setHistoryLogs(logs)
+      // Manuel yenileme: uzak referansları da tazele
+      const scanned = await window.electronAPI.scanDirectory(currentDir, true)
+      if (!mountedRef.current) return
+      setProjects((prev) => mergeProjects(prev, scanned))
+      await reloadHistory()
+    } catch (err: any) {
+      showToast('error', err?.message || 'Yenileme başarısız.')
     } finally {
-      setIsRefreshing(false)
+      if (mountedRef.current) setIsRefreshing(false)
     }
-  }
+  }, [currentDir, handleSelectDirectory, reloadHistory, showToast])
 
-  // Refresh a single project
-  const handleRefreshSingleProject = async (project: Project) => {
-    try {
-      const refreshed = await window.electronAPI.scanSingleProject(project.path)
-      setProjects((prev) => prev.map((p) => (p.path === refreshed.path ? refreshed : p)))
-      if (activeCommitProject?.path === project.path) {
-        setActiveCommitProject(refreshed)
+  const handleRefreshSingleProject = useCallback(
+    async (project: Project) => {
+      const refreshed = await refreshProject(project.path)
+      syncActiveProjects(refreshed)
+      return refreshed
+    },
+    [refreshProject, syncActiveProjects]
+  )
+
+  // ---- Push ----
+  const handlePush = useCallback(
+    async (projectPath: string, commitMessage: string) => {
+      try {
+        const res = await window.electronAPI.pushProject(projectPath, commitMessage)
+        const refreshed = await refreshProject(projectPath)
+        syncActiveProjects(refreshed)
+        await reloadHistory()
+
+        if (res.success) {
+          showToast('success', 'Push başarıyla tamamlandı.')
+        } else {
+          showToast('error', res.error?.message || 'Push başarısız oldu.')
+        }
+        return res
+      } catch (err: any) {
+        showToast('error', err?.message || 'Push sırasında bir hata oluştu.')
+        return {
+          success: false,
+          error: {
+            title: 'Push Başarısız',
+            message: err?.message || 'Beklenmeyen bir hata oluştu.',
+            suggestions: [],
+            rawStderr: '',
+          },
+        }
+      } finally {
+        clearProgress(projectPath)
       }
-    } catch (e) {
-      console.error('Refresh single project error:', e)
-    }
-  }
+    },
+    [refreshProject, syncActiveProjects, reloadHistory, showToast, clearProgress]
+  )
 
-  // Push project
-  const handlePush = async (projectPath: string, commitMessage: string) => {
-    const res = await window.electronAPI.pushProject(projectPath, commitMessage)
-    // Refresh project status
-    const targetProject = projects.find((p) => p.path === projectPath)
-    if (targetProject) {
-      await handleRefreshSingleProject(targetProject)
-    }
-    const logs = await window.electronAPI.getHistory()
-    setHistoryLogs(logs)
-    return res
-  }
+  // ---- Repo oluştur ----
+  const handleCreateAndPush = useCallback(
+    async (options: {
+      projectPath: string
+      repoName: string
+      description: string
+      isPrivate: boolean
+      createGitIgnore: boolean
+      techStack: Project['techStack']
+      connectIfExists?: boolean
+    }) => {
+      try {
+        const res = await window.electronAPI.initAndCreateRepo(options)
+        const refreshed = await refreshProject(options.projectPath)
+        syncActiveProjects(refreshed)
+        await reloadHistory()
+        return res
+      } catch (err: any) {
+        const message = err?.message || 'Repository oluşturulamadı.'
+        showToast('error', message)
+        return {
+          success: false,
+          error: {
+            title: 'İşlem Başarısız',
+            message,
+            suggestions: [],
+            rawStderr: '',
+          },
+        }
+      } finally {
+        clearProgress(options.projectPath)
+      }
+    },
+    [refreshProject, syncActiveProjects, reloadHistory, showToast, clearProgress]
+  )
 
-  // Create repository and push
-  const handleCreateAndPush = async (options: {
-    projectPath: string
-    repoName: string
-    description: string
-    isPrivate: boolean
-    createGitIgnore: boolean
-    techStack: Project['techStack']
-  }) => {
-    const res = await window.electronAPI.initAndCreateRepo(options)
-    const targetProject = projects.find((p) => p.path === options.projectPath)
-    if (targetProject) {
-      await handleRefreshSingleProject(targetProject)
-    }
-    const logs = await window.electronAPI.getHistory()
-    setHistoryLogs(logs)
-    return res
-  }
+  // ---- Remote bağla ----
+  const handleConnectRemote = useCallback(
+    async (projectPath: string, remoteUrl: string, pushAfterConnect?: boolean) => {
+      try {
+        const res = await window.electronAPI.connectRemote(projectPath, remoteUrl, pushAfterConnect)
+        const refreshed = await refreshProject(projectPath)
+        syncActiveProjects(refreshed)
+        await reloadHistory()
 
-  // Connect remote
-  const handleConnectRemote = async (projectPath: string, remoteUrl: string) => {
-    const res = await window.electronAPI.connectRemote(projectPath, remoteUrl)
-    const targetProject = projects.find((p) => p.path === projectPath)
-    if (targetProject) {
-      await handleRefreshSingleProject(targetProject)
-    }
-    const logs = await window.electronAPI.getHistory()
-    setHistoryLogs(logs)
-    return res
-  }
+        if (res.success) showToast('success', 'Proje GitHub deposuna bağlandı.')
+        else showToast('error', res.error?.message || 'Bağlantı kurulamadı.')
 
-  // Create GitHub Release
-  const handleCreateRelease = async (options: any) => {
-    const res = await window.electronAPI.createRelease(options)
-    const logs = await window.electronAPI.getHistory()
-    setHistoryLogs(logs)
-    return res
-  }
+        return res
+      } catch (err: any) {
+        const message = err?.message || 'Bağlantı kurulamadı.'
+        showToast('error', message)
+        return {
+          success: false,
+          error: {
+            title: 'Bağlantı Hatası',
+            message,
+            suggestions: [],
+            rawStderr: '',
+          },
+        }
+      } finally {
+        clearProgress(projectPath)
+      }
+    },
+    [refreshProject, syncActiveProjects, reloadHistory, showToast, clearProgress]
+  )
 
-  // Add .env to .gitignore
-  const handleAddEnvToGitIgnore = async (projectPath: string) => {
-    await window.electronAPI.addEnvToGitIgnore(projectPath)
-    const targetProject = projects.find((p) => p.path === projectPath)
-    if (targetProject) {
-      await handleRefreshSingleProject(targetProject)
-    }
-    return true
-  }
+  // ---- Release ----
+  const handleCreateRelease = useCallback(
+    async (options: any) => {
+      try {
+        const res = await window.electronAPI.createRelease(options)
+        await reloadHistory()
+        if (!res.success) showToast('error', res.error || 'Release oluşturulamadı.')
+        return res
+      } catch (err: any) {
+        const message = err?.message || 'Release oluşturulamadı.'
+        showToast('error', message)
+        return { success: false, error: message }
+      }
+    },
+    [reloadHistory, showToast]
+  )
 
-  // Create .gitignore
-  const handleCreateGitIgnore = async (project: Project) => {
-    await window.electronAPI.createGitIgnore(project.path, project.techStack)
-    await handleRefreshSingleProject(project)
-  }
+  // ---- .env koruması ----
+  const handleAddEnvToGitIgnore = useCallback(
+    async (projectPath: string) => {
+      try {
+        await window.electronAPI.addEnvToGitIgnore(projectPath)
+        const refreshed = await refreshProject(projectPath)
+        syncActiveProjects(refreshed)
+        showToast('success', 'Hassas dosyalar .gitignore içine eklendi.')
+        return true
+      } catch (err: any) {
+        showToast('error', err?.message || '.gitignore güncellenemedi.')
+        return false
+      }
+    },
+    [refreshProject, syncActiveProjects, showToast]
+  )
 
-  // Push all
-  const handlePushAll = async (projectsToPush: Project[], commitMessage: string) => {
-    for (const proj of projectsToPush) {
-      await window.electronAPI.pushProject(proj.path, commitMessage)
-      await handleRefreshSingleProject(proj)
-    }
-    const logs = await window.electronAPI.getHistory()
-    setHistoryLogs(logs)
-  }
+  // ---- .gitignore oluştur ----
+  const handleCreateGitIgnore = useCallback(
+    async (project: Project) => {
+      try {
+        await window.electronAPI.createGitIgnore(project.path, project.techStack)
+        const refreshed = await refreshProject(project.path)
+        syncActiveProjects(refreshed)
+        showToast('success', `${project.techStack} .gitignore hazırlandı.`)
+      } catch (err: any) {
+        showToast('error', err?.message || '.gitignore oluşturulamadı.')
+      }
+    },
+    [refreshProject, syncActiveProjects, showToast]
+  )
 
-  // Shell open handlers
-  const handleOpenTerminal = (project: Project) => {
-    window.electronAPI.openTerminal(project.path)
-  }
+  // ---- Büyük dosyaları temizle ----
+  const handleCleanOversizedFiles = useCallback(
+    async (project: Project) => {
+      try {
+        const res = await window.electronAPI.cleanOversizedFiles(project.path)
+        const refreshed = await refreshProject(project.path)
+        syncActiveProjects(refreshed)
+        showToast('success', res.message || 'Büyük dosyalar Git takibinden temizlendi.')
+        return true
+      } catch (err: any) {
+        showToast('error', err?.message || 'Büyük dosyalar temizlenemedi.')
+        return false
+      }
+    },
+    [refreshProject, syncActiveProjects, showToast]
+  )
 
-  const handleOpenFolder = (project: Project) => {
-    window.electronAPI.openFolder(project.path)
-  }
+  // ---- Toplu push ----
+  const handlePushAll = useCallback(
+    async (projectsToPush: Project[], commitMessage: string) => {
+      let successCount = 0
+      const failures: string[] = []
 
-  const handleOpenGitHub = (project: Project) => {
+      for (const proj of projectsToPush) {
+        try {
+          const res = await window.electronAPI.pushProject(proj.path, commitMessage)
+          if (res.success) successCount++
+          else failures.push(proj.name)
+        } catch {
+          failures.push(proj.name)
+        }
+        const refreshed = await refreshProject(proj.path)
+        if (refreshed) syncActiveProjects(refreshed)
+        clearProgress(proj.path)
+      }
+
+      await reloadHistory()
+
+      if (failures.length === 0) {
+        showToast('success', `${successCount} proje başarıyla pushlandı.`)
+      } else {
+        showToast(
+          'error',
+          `${successCount} başarılı, ${failures.length} başarısız: ${failures.join(', ')}`
+        )
+      }
+
+      return { successCount, failures }
+    },
+    [refreshProject, syncActiveProjects, reloadHistory, showToast, clearProgress]
+  )
+
+  // ---- Shell ----
+  const handleOpenTerminal = useCallback((project: Project) => {
+    window.electronAPI.openTerminal(project.path).catch((e) => showToast('error', e.message))
+  }, [showToast])
+
+  const handleOpenFolder = useCallback((project: Project) => {
+    window.electronAPI.openFolder(project.path).catch((e) => showToast('error', e.message))
+  }, [showToast])
+
+  const handleOpenGitHub = useCallback((project: Project) => {
     if (project.githubHtmlUrl) {
-      window.electronAPI.openExternal(project.githubHtmlUrl)
+      window.electronAPI.openExternal(project.githubHtmlUrl).catch(() => {})
     }
-  }
+  }, [])
 
-  // Filtered & searched project list
+  // ---- Filtreleme ----
   const filteredProjects = useMemo(() => {
     return projects.filter((project) => {
-      // 1. Search term match
       if (searchTerm.trim()) {
         const term = searchTerm.toLowerCase()
         const matchName = project.name.toLowerCase().includes(term)
         const matchTech = project.techStack.toLowerCase().includes(term)
         const matchPath = project.path.toLowerCase().includes(term)
         const matchRepo = (project.githubRepo || '').toLowerCase().includes(term)
-        if (!matchName && !matchTech && !matchPath && !matchRepo) {
-          return false
-        }
+        if (!matchName && !matchTech && !matchPath && !matchRepo) return false
       }
 
-      // 2. Filter tabs match
       switch (activeFilter) {
         case 'clean':
           return (
@@ -319,10 +529,13 @@ export default function App() {
             project.hasRemote &&
             project.status === 'clean' &&
             project.changesCount === 0 &&
-            project.aheadCount === 0
+            project.aheadCount === 0 &&
+            project.behindCount === 0
           )
         case 'needs_push':
-          return project.isGitRepo && (project.changesCount > 0 || project.aheadCount > 0)
+          return project.isGitRepo && project.hasRemote && (project.changesCount > 0 || project.aheadCount > 0)
+        case 'needs_pull':
+          return project.isGitRepo && project.hasRemote && project.behindCount > 0
         case 'not_connected':
           return (
             !project.isGitRepo ||
@@ -331,20 +544,42 @@ export default function App() {
             project.githubMatchStatus === 'no_remote'
           )
         case 'has_sensitive':
-          return project.sensitiveFilesFound && project.sensitiveFilesFound.length > 0
+          return !!project.sensitiveFilesFound?.length
         default:
           return true
       }
     })
   }, [projects, searchTerm, activeFilter])
 
+  /** Push edilebilir projeler: Git repo + remote var + değişiklik veya commit var */
   const projectsNeedingPush = useMemo(() => {
-    return projects.filter((p) => p.isGitRepo && (p.changesCount > 0 || p.aheadCount > 0))
+    return projects.filter(
+      (p) => p.isGitRepo && p.hasRemote && (p.changesCount > 0 || p.aheadCount > 0)
+    )
   }, [projects])
 
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#0b0f17] text-slate-100 select-none">
-      {/* Header */}
+      {/* Git yokken uygulamayı kullanılamaz gibi göster */}
+      {gitInfo && !gitInfo.installed && (
+        <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center p-8">
+          <AlertTriangle className="w-12 h-12 text-rose-400" />
+          <div>
+            <h2 className="text-lg font-bold text-white mb-2">Git kurulu değil</h2>
+            <p className="text-xs text-slate-400 max-w-md">
+              Bu uygulama Git komutlarını çalıştırarak projeleri yönetir. Başlamak için Git'i
+              kurun veya Ayarlar bölümünde doğru Git yolunu girin.
+            </p>
+          </div>
+          <button
+            onClick={() => setIsSettingsOpen(true)}
+            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-colors"
+          >
+            Ayarları Aç
+          </button>
+        </div>
+      )}
+
       <Header
         user={currentUser}
         searchTerm={searchTerm}
@@ -359,7 +594,6 @@ export default function App() {
         currentPath={currentDir}
       />
 
-      {/* Global Status Bar */}
       {projects.length > 0 && (
         <StatsBar
           projects={projects}
@@ -369,15 +603,15 @@ export default function App() {
         />
       )}
 
-      {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main
+        className={`flex-1 overflow-y-auto p-6 ${gitInfo && !gitInfo.installed ? 'hidden' : ''}`}
+      >
         {isLoading ? (
           <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-3">
             <RefreshCw className="w-8 h-8 animate-spin text-indigo-400" />
             <p className="text-sm font-medium">Projeler taranıyor ve Git durumları kontrol ediliyor...</p>
           </div>
         ) : projects.length === 0 ? (
-          /* Empty State */
           <div className="h-full min-h-[400px] flex flex-col items-center justify-center text-center p-8 max-w-lg mx-auto">
             <div className="w-16 h-16 rounded-3xl bg-indigo-600/10 border border-indigo-500/20 flex items-center justify-center text-indigo-400 mb-5 shadow-inner">
               <FolderSearch className="w-8 h-8" />
@@ -385,7 +619,8 @@ export default function App() {
             <h2 className="text-lg font-bold text-white mb-2">Başlamak için Bir Klasör Seçin</h2>
             <p className="text-xs text-slate-400 leading-relaxed mb-6">
               AI / vibe coding ile geliştirdiğiniz projelerin bulunduğu ana klasörü (örn.{' '}
-              <code className="text-indigo-300 font-mono">C:\Projects</code>) seçin. Klasördeki tüm alt projeler otomatik olarak taranacak ve Git durumları belirlenecektir.
+              <code className="text-indigo-300 font-mono">C:\Projects</code>) seçin. Klasördeki tüm alt
+              projeler otomatik olarak taranacak ve Git durumları belirlenecektir.
             </p>
             <div className="flex flex-col sm:flex-row items-center gap-3">
               <button
@@ -405,10 +640,11 @@ export default function App() {
             </div>
           </div>
         ) : filteredProjects.length === 0 ? (
-          /* Search / Filter Empty */
           <div className="h-full min-h-[300px] flex flex-col items-center justify-center text-slate-400 text-xs">
             <AlertTriangle className="w-8 h-8 text-amber-400/60 mb-2" />
-            <p className="font-semibold text-slate-300">Aramanıza veya filtreye uygun proje bulunamadı</p>
+            <p className="font-semibold text-slate-300">
+              Aramanıza veya filtreye uygun proje bulunamadı
+            </p>
             <button
               onClick={() => {
                 setSearchTerm('')
@@ -420,19 +656,19 @@ export default function App() {
             </button>
           </div>
         ) : (
-          /* Projects Grid */
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
             {filteredProjects.map((project) => (
               <ProjectCard
                 key={project.path}
                 project={project}
-                onPushClick={(p) => setActiveCommitProject(p)}
-                onViewChangesClick={(p) => setActiveCommitProject(p)}
-                onCreateRepoClick={(p) => setActiveCreateProject(p)}
-                onConnectRepoClick={(p) => setActiveConnectProject(p)}
-                onReleaseClick={(p) => setActiveReleaseProject(p)}
+                onPushClick={setActiveCommitProject}
+                onViewChangesClick={setActiveCommitProject}
+                onCreateRepoClick={setActiveCreateProject}
+                onConnectRepoClick={setActiveConnectProject}
+                onReleaseClick={setActiveReleaseProject}
                 onAddEnvToGitIgnore={(p) => handleAddEnvToGitIgnore(p.path)}
-                onCreateGitIgnore={(p) => handleCreateGitIgnore(p)}
+                onCreateGitIgnore={handleCreateGitIgnore}
+                onCleanOversizedFiles={handleCleanOversizedFiles}
                 onRefreshProject={handleRefreshSingleProject}
                 onOpenFolder={handleOpenFolder}
                 onOpenTerminal={handleOpenTerminal}
@@ -444,7 +680,39 @@ export default function App() {
         )}
       </main>
 
-      {/* Commit & Push Modal */}
+      {/* Toast Bildirimleri */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-5 right-5 z-[60] flex flex-col gap-2 max-w-sm">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`flex items-start gap-2.5 px-4 py-3 rounded-xl border backdrop-blur-md shadow-2xl text-xs font-medium animate-slide-up ${
+                toast.kind === 'success'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                  : toast.kind === 'error'
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                    : 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+              }`}
+            >
+              {toast.kind === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-px" />
+              ) : toast.kind === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-px" />
+              ) : (
+                <FolderSearch className="w-4 h-4 shrink-0 mt-px" />
+              )}
+              <span className="flex-1 leading-relaxed">{toast.message}</span>
+              <button
+                onClick={() => setToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+                className="opacity-60 hover:opacity-100 transition-opacity"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {activeCommitProject && (
         <CommitModal
           project={activeCommitProject}
@@ -456,20 +724,22 @@ export default function App() {
         />
       )}
 
-      {/* Create Repo Modal */}
       {activeCreateProject && (
         <CreateRepoModal
           project={activeCreateProject}
           currentUser={currentUser}
+          defaultVisibility={settings.defaultVisibility}
           isOpen={!!activeCreateProject}
           onClose={() => setActiveCreateProject(null)}
           onCreateAndPush={handleCreateAndPush}
-          onConnectExisting={handleConnectRemote}
+          onProjectUpdated={(updated) => {
+            setProjects((prev) => prev.map((p) => (p.path === updated.path ? updated : p)))
+            setActiveCreateProject(updated)
+          }}
           progress={progressMap[activeCreateProject.path] || null}
         />
       )}
 
-      {/* Connect Remote Modal */}
       {activeConnectProject && (
         <ConnectRepoModal
           project={activeConnectProject}
@@ -480,18 +750,16 @@ export default function App() {
         />
       )}
 
-      {/* GitHub Release Modal */}
       {activeReleaseProject && (
         <CreateReleaseModal
           project={activeReleaseProject}
           isOpen={!!activeReleaseProject}
           onClose={() => setActiveReleaseProject(null)}
           onCreateRelease={handleCreateRelease}
-          onOpenExternal={(url) => window.electronAPI.openExternal(url)}
+          onOpenExternal={(url) => window.electronAPI.openExternal(url).catch(() => {})}
         />
       )}
 
-      {/* Push All Modal */}
       <PushAllModal
         projectsToPush={projectsNeedingPush}
         isOpen={isPushAllOpen}
@@ -499,7 +767,6 @@ export default function App() {
         onConfirmPushAll={handlePushAll}
       />
 
-      {/* History Modal */}
       <ActivityHistoryModal
         logs={historyLogs}
         isOpen={isHistoryOpen}
@@ -510,7 +777,6 @@ export default function App() {
         }}
       />
 
-      {/* Settings Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -524,33 +790,42 @@ export default function App() {
         }}
         onVerifyToken={async (token) => {
           const res = await window.electronAPI.verifyToken(token)
-          if (res.success && res.user) {
-            setCurrentUser(res.user)
-            setSettings((prev) => ({ ...prev, githubToken: token }))
-          }
+          if (res.success && res.user) setCurrentUser(res.user)
           return res
         }}
         onDisconnectGitHub={async () => {
           await window.electronAPI.disconnectGitHub()
           setCurrentUser(null)
-          setSettings((prev) => ({ ...prev, githubToken: '' }))
+          const saved = await window.electronAPI.getSettings()
+          setSettings(saved)
           return true
         }}
-        onOpenExternal={(url) => window.electronAPI.openExternal(url)}
+        onOpenExternal={(url) => window.electronAPI.openExternal(url).catch(() => {})}
+        onRefreshGitInfo={async () => {
+          const info = await window.electronAPI.checkGitInstalled()
+          setGitInfo(info)
+          return info
+        }}
       />
 
-      {/* Git Missing Modal */}
       <NoGitModal
         isOpen={isNoGitOpen}
         onRetry={async () => {
           const res = await window.electronAPI.checkGitInstalled()
           setGitInfo(res)
-          if (res.installed) {
-            setIsNoGitOpen(false)
-          }
+          if (res.installed) setIsNoGitOpen(false)
         }}
-        onOpenDownload={() => window.electronAPI.openExternal('https://git-scm.com/download/win')}
+        onOpenDownload={() => window.electronAPI.openExternal('https://git-scm.com/download/win').catch(() => {})}
       />
     </div>
   )
+}
+
+/**
+ * Yenileme sonrası liste birleştirme: taranan sonuçlar yeni liste olur,
+ * ama kaydedilmiş tek projeler kaybolmaz.
+ */
+function mergeProjects(previous: Project[], scanned: Project[]): Project[] {
+  if (scanned.length === 0 && previous.length > 0) return previous
+  return scanned
 }

@@ -1,8 +1,15 @@
 import React from 'react'
-import { CheckCircle2, AlertTriangle, CircleDashed, UploadCloud, ShieldAlert, Sparkles } from 'lucide-react'
+import {
+  CheckCircle2,
+  AlertTriangle,
+  CircleDashed,
+  UploadCloud,
+  ShieldAlert,
+  GitPullRequestArrow,
+} from 'lucide-react'
 import { Project } from '../../electron/types'
 
-export type FilterType = 'all' | 'needs_push' | 'clean' | 'not_connected' | 'has_sensitive'
+export type FilterType = 'all' | 'needs_push' | 'clean' | 'not_connected' | 'has_sensitive' | 'needs_pull'
 
 interface StatsBarProps {
   projects: Project[]
@@ -20,98 +27,115 @@ export const StatsBar: React.FC<StatsBarProps> = ({
   const totalCount = projects.length
 
   const cleanCount = projects.filter(
-    (p) => p.isGitRepo && p.hasRemote && p.status === 'clean' && p.changesCount === 0 && p.aheadCount === 0
+    (p) =>
+      p.isGitRepo &&
+      p.hasRemote &&
+      p.status === 'clean' &&
+      p.changesCount === 0 &&
+      p.aheadCount === 0 &&
+      p.behindCount === 0
   ).length
 
+  // Push edilebilir = Git repo + remote var + (çalışma alanı değişikliği VEYA pushlanmamış commit)
   const needsPushCount = projects.filter(
-    (p) => p.isGitRepo && (p.changesCount > 0 || p.aheadCount > 0)
+    (p) => p.isGitRepo && p.hasRemote && (p.changesCount > 0 || p.aheadCount > 0)
   ).length
+
+  const needsPullCount = projects.filter((p) => p.isGitRepo && p.hasRemote && p.behindCount > 0).length
 
   const notConnectedCount = projects.filter(
-    (p) => !p.isGitRepo || !p.hasRemote || p.githubMatchStatus === 'not_on_github' || p.githubMatchStatus === 'no_remote'
+    (p) =>
+      !p.isGitRepo ||
+      !p.hasRemote ||
+      p.githubMatchStatus === 'not_on_github' ||
+      p.githubMatchStatus === 'no_remote'
   ).length
 
-  const sensitiveRiskCount = projects.filter(
-    (p) => p.sensitiveFilesFound && p.sensitiveFilesFound.length > 0
-  ).length
+  const sensitiveRiskCount = projects.filter((p) => p.sensitiveFilesFound?.length > 0).length
+
+  const pillClass = (active: boolean, activeCls: string) =>
+    `flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
+      active
+        ? `${activeCls} border shadow-sm`
+        : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
+    }`
 
   return (
     <div className="px-6 py-3 bg-[#0f1523]/70 border-b border-white/[0.05] flex flex-wrap items-center justify-between gap-3">
-      {/* Summary Pill Filters */}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
-        {/* All projects */}
         <button
           onClick={() => onFilterChange('all')}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
-            activeFilter === 'all'
-              ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40 shadow-sm'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-          }`}
+          className={pillClass(activeFilter === 'all', 'bg-indigo-600/20 text-indigo-300 border-indigo-500/40')}
         >
           <span className="font-bold text-white">{totalCount}</span>
           <span>Proje</span>
         </button>
 
-        {/* Clean */}
         <button
           onClick={() => onFilterChange('clean')}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
-            activeFilter === 'clean'
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-          }`}
+          className={pillClass(
+            activeFilter === 'clean',
+            'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+          )}
         >
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
           <span className="font-bold text-emerald-300">{cleanCount}</span>
           <span>Güncel</span>
         </button>
 
-        {/* Needs Push */}
         <button
           onClick={() => onFilterChange('needs_push')}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
-            activeFilter === 'needs_push'
-              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-          }`}
+          className={pillClass(
+            activeFilter === 'needs_push',
+            'bg-amber-500/20 text-amber-300 border-amber-500/40'
+          )}
         >
           <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
           <span className="font-bold text-amber-300">{needsPushCount}</span>
           <span>Push Bekliyor</span>
         </button>
 
-        {/* Not connected to GitHub */}
+        {needsPullCount > 0 && (
+          <button
+            onClick={() => onFilterChange('needs_pull')}
+            className={pillClass(
+              activeFilter === 'needs_pull',
+              'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+            )}
+          >
+            <GitPullRequestArrow className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="font-bold text-cyan-300">{needsPullCount}</span>
+            <span>Güncelleme Bekliyor</span>
+          </button>
+        )}
+
         <button
           onClick={() => onFilterChange('not_connected')}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
-            activeFilter === 'not_connected'
-              ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-sm'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-          }`}
+          className={pillClass(
+            activeFilter === 'not_connected',
+            'bg-purple-500/20 text-purple-300 border-purple-500/40'
+          )}
         >
-          <CircleDashed className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="font-bold text-cyan-300">{notConnectedCount}</span>
-          <span>GitHub'a Bağlı Değil</span>
+          <CircleDashed className="w-3.5 h-3.5 text-purple-400" />
+          <span className="font-bold text-purple-300">{notConnectedCount}</span>
+          <span>Bağlı Değil</span>
         </button>
 
-        {/* Sensitive warnings */}
         {sensitiveRiskCount > 0 && (
           <button
             onClick={() => onFilterChange('has_sensitive')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all ${
-              activeFilter === 'has_sensitive'
-                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-sm'
-                : 'text-rose-400/80 hover:text-rose-300 hover:bg-rose-500/10'
-            }`}
+            className={pillClass(
+              activeFilter === 'has_sensitive',
+              'bg-rose-500/20 text-rose-300 border-rose-500/40'
+            )}
           >
             <ShieldAlert className="w-3.5 h-3.5 text-rose-400 animate-pulse" />
             <span className="font-bold text-rose-300">{sensitiveRiskCount}</span>
-            <span>.env Uyarısı</span>
+            <span>Hassas Dosya</span>
           </button>
         )}
       </div>
 
-      {/* Push All Button (Secondary/Optional as requested in #32) */}
       {needsPushCount > 0 && (
         <button
           onClick={onPushAllClick}

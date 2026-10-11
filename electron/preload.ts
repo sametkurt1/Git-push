@@ -1,20 +1,63 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { ActivityLog, AppSettings, ChangedFile, GitInstallInfo, GitHubUser, Project, PushStepProgress, TechStack } from './types'
+import {
+  ActivityLog,
+  AppSettings,
+  GitHubUser,
+  GitInstallInfo,
+  Project,
+  PushStepProgress,
+  TechStack,
+  CreateReleaseOptions,
+  GitHubRelease,
+} from './types'
+
+export interface FormattedGitError {
+  title: string
+  message: string
+  suggestions: string[]
+  rawStderr: string
+}
+
+export interface IpcErrorShape {
+  __ipcError: true
+  message: string
+  code?: number | string
+}
+
+/** IPC katmanından gelen, sarmalayıcının normalize ettiği hata */
+function isIpcError(value: unknown): value is IpcErrorShape {
+  return !!value && typeof value === 'object' && (value as any).__ipcError === true
+}
+
+/**
+ * Tüm IPC çağrılarını tek noktadan geçirir:
+ * - Main process'teki beklenmeyen hatalar Promise reject olarak sızar (modallar donmasın diye)
+ * - Renderer tarafında tek tip hata şekli garanti edilir
+ */
+async function invoke<T>(channel: string, ...args: any[]): Promise<T> {
+  const result = await ipcRenderer.invoke(channel, ...args)
+  if (isIpcError(result)) {
+    throw new Error(result.message)
+  }
+  return result as T
+}
 
 export interface ElectronAPI {
   checkGitInstalled: () => Promise<GitInstallInfo>
   selectDirectory: () => Promise<string | null>
-  scanDirectory: (rootDir: string) => Promise<Project[]>
-  scanSingleProject: (projectPath: string) => Promise<Project>
+  /** refreshRemote=false ile uzak referanslar yenilenmez (hızlı, lokal tarama) */
+  scanDirectory: (rootDir: string, refreshRemote?: boolean) => Promise<Project[]>
+  scanSingleProject: (projectPath: string, refreshRemote?: boolean) => Promise<Project>
   openTerminal: (targetPath: string) => Promise<boolean>
-  openFolder: (targetPath: string) => Promise<string>
-  openExternal: (url: string) => Promise<void>
+  openFolder: (targetPath: string) => Promise<boolean>
+  openExternal: (url: string) => Promise<boolean>
   addEnvToGitIgnore: (projectPath: string) => Promise<boolean>
   createGitIgnore: (projectPath: string, techStack: TechStack) => Promise<boolean>
+  cleanOversizedFiles: (projectPath: string) => Promise<{ success: boolean; message: string }>
   pushProject: (
     projectPath: string,
     commitMessage: string
-  ) => Promise<{ success: boolean; error?: any }>
+  ) => Promise<{ success: boolean; error?: FormattedGitError; committed?: boolean }>
   initAndCreateRepo: (options: {
     projectPath: string
     repoName: string
@@ -22,55 +65,101 @@ export interface ElectronAPI {
     isPrivate: boolean
     createGitIgnore: boolean
     techStack: TechStack
-  }) => Promise<{ success: boolean; repoUrl?: string; error?: any; rawMessage?: string }>
-  connectRemote: (projectPath: string, remoteUrl: string) => Promise<boolean>
+    connectIfExists?: boolean
+  }) => Promise<{ success: boolean; repoUrl?: string; error?: FormattedGitError; rawMessage?: string }>
+  connectRemote: (
+    projectPath: string,
+    remoteUrl: string,
+    pushAfterConnect?: boolean
+  ) => Promise<{ success: boolean; error?: FormattedGitError }>
   verifyToken: (token: string) => Promise<{ success: boolean; user?: GitHubUser; error?: string }>
-  startDeviceFlow: () => Promise<{ success: boolean; device_code?: string; user_code?: string; verification_uri?: string; interval?: number; error?: string }>
+  detectSystemAccount: () => Promise<{ success: boolean; user?: GitHubUser; error?: string }>
+  startDeviceFlow: () => Promise<{
+    success: boolean
+    device_code?: string
+    user_code?: string
+    verification_uri?: string
+    interval?: number
+    expires_in?: number
+    error?: string
+  }>
   pollDeviceFlow: (deviceCode: string) => Promise<{ status: string; user?: GitHubUser; error?: string }>
   disconnectGitHub: () => Promise<boolean>
-  checkRepo: (owner: string, repo: string) => Promise<{ exists: boolean; htmlUrl?: string; cloneUrl?: string; isPrivate?: boolean; error?: string }>
+  checkRepo: (
+    owner: string,
+    repo: string
+  ) => Promise<{ exists: boolean | null; htmlUrl?: string; cloneUrl?: string; isPrivate?: boolean; error?: string }>
+  getCurrentUser: () => Promise<GitHubUser | null>
   getSettings: () => Promise<AppSettings>
   saveSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>
   getHistory: () => Promise<ActivityLog[]>
   clearHistory: () => Promise<boolean>
   onPushProgress: (callback: (data: PushStepProgress & { projectPath: string }) => void) => () => void
-  createRelease: (options: import('./types').CreateReleaseOptions) => Promise<{ success: boolean; release?: import('./types').GitHubRelease; error?: string }>
-  listReleases: (owner: string, repo: string) => Promise<import('./types').GitHubRelease[]>
+  onUserChanged: (callback: (user: GitHubUser | null) => void) => () => void
+  createRelease: (
+    options: CreateReleaseOptions
+  ) => Promise<{ success: boolean; release?: GitHubRelease; error?: string }>
+  listReleases: (owner: string, repo: string) => Promise<GitHubRelease[]>
   getTags: (projectPath: string) => Promise<string[]>
   getRecentCommits: (projectPath: string, count?: number) => Promise<{ hash: string; message: string }[]>
 }
 
 const api: ElectronAPI = {
-  checkGitInstalled: () => ipcRenderer.invoke('git:check-installed'),
-  selectDirectory: () => ipcRenderer.invoke('dialog:select-directory'),
-  scanDirectory: (rootDir: string) => ipcRenderer.invoke('git:scan-directory', rootDir),
-  scanSingleProject: (projectPath: string) => ipcRenderer.invoke('git:scan-single-project', projectPath),
-  openTerminal: (targetPath: string) => ipcRenderer.invoke('shell:open-terminal', targetPath),
-  openFolder: (targetPath: string) => ipcRenderer.invoke('shell:open-folder', targetPath),
-  openExternal: (url: string) => ipcRenderer.invoke('shell:open-external', url),
-  addEnvToGitIgnore: (projectPath: string) => ipcRenderer.invoke('git:add-env-to-gitignore', projectPath),
-  createGitIgnore: (projectPath: string, techStack: TechStack) => ipcRenderer.invoke('git:create-gitignore', projectPath, techStack),
-  pushProject: (projectPath: string, commitMessage: string) => ipcRenderer.invoke('git:push-project', projectPath, commitMessage),
-  initAndCreateRepo: (options) => ipcRenderer.invoke('git:init-and-create-repo', options),
-  connectRemote: (projectPath: string, remoteUrl: string) => ipcRenderer.invoke('git:connect-remote', projectPath, remoteUrl),
-  verifyToken: (token: string) => ipcRenderer.invoke('github:verify-token', token),
-  startDeviceFlow: () => ipcRenderer.invoke('github:start-device-flow'),
-  pollDeviceFlow: (deviceCode: string) => ipcRenderer.invoke('github:poll-device-flow', deviceCode),
-  disconnectGitHub: () => ipcRenderer.invoke('github:disconnect'),
-  checkRepo: (owner: string, repo: string) => ipcRenderer.invoke('github:check-repo', owner, repo),
-  getSettings: () => ipcRenderer.invoke('store:get-settings'),
-  saveSettings: (settings) => ipcRenderer.invoke('store:save-settings', settings),
-  getHistory: () => ipcRenderer.invoke('store:get-history'),
-  clearHistory: () => ipcRenderer.invoke('store:clear-history'),
-  createRelease: (options) => ipcRenderer.invoke('github:create-release', options),
-  listReleases: (owner, repo) => ipcRenderer.invoke('github:list-releases', owner, repo),
-  getTags: (projectPath) => ipcRenderer.invoke('git:get-tags', projectPath),
-  getRecentCommits: (projectPath, count = 10) => ipcRenderer.invoke('git:get-recent-commits', projectPath, count),
+  checkGitInstalled: () => invoke('git:check-installed'),
+  selectDirectory: () => invoke('dialog:select-directory'),
+  scanDirectory: (rootDir: string, refreshRemote?: boolean) =>
+    invoke('git:scan-directory', rootDir, refreshRemote),
+  scanSingleProject: (projectPath: string, refreshRemote?: boolean) =>
+    invoke('git:scan-single-project', projectPath, refreshRemote),
+
+  openTerminal: (targetPath: string) => invoke('shell:open-terminal', targetPath),
+  openFolder: (targetPath: string) => invoke('shell:open-folder', targetPath),
+  openExternal: (url: string) => invoke('shell:open-external', url),
+
+  addEnvToGitIgnore: (projectPath: string) => invoke('git:add-env-to-gitignore', projectPath),
+  createGitIgnore: (projectPath: string, techStack: TechStack) =>
+    invoke('git:create-gitignore', projectPath, techStack),
+  cleanOversizedFiles: (projectPath: string) => invoke('git:clean-oversized-files', projectPath),
+
+  pushProject: (projectPath: string, commitMessage: string) =>
+    invoke('git:push-project', projectPath, commitMessage),
+
+  initAndCreateRepo: (options) => invoke('git:init-and-create-repo', options),
+  connectRemote: (projectPath: string, remoteUrl: string, pushAfterConnect = true) =>
+    invoke('git:connect-remote', projectPath, remoteUrl, pushAfterConnect),
+
+  verifyToken: (token: string) => invoke('github:verify-token', token),
+  detectSystemAccount: () => invoke('github:detect-system-account'),
+  startDeviceFlow: () => invoke('github:start-device-flow'),
+  pollDeviceFlow: (deviceCode: string) => invoke('github:poll-device-flow', deviceCode),
+  disconnectGitHub: () => invoke('github:disconnect'),
+  checkRepo: (owner: string, repo: string) => invoke('github:check-repo', owner, repo),
+  getCurrentUser: () => invoke('github:get-current-user'),
+
+  getSettings: () => invoke('store:get-settings'),
+  saveSettings: (settings) => invoke('store:save-settings', settings),
+  getHistory: () => invoke('store:get-history'),
+  clearHistory: () => invoke('store:clear-history'),
+
+  createRelease: (options) => invoke('github:create-release', options),
+  listReleases: (owner: string, repo: string) => invoke('github:list-releases', owner, repo),
+  getTags: (projectPath: string) => invoke('git:get-tags', projectPath),
+  getRecentCommits: (projectPath: string, count = 10) =>
+    invoke('git:get-recent-commits', projectPath, count),
+
   onPushProgress: (callback) => {
-    const handler = (_: any, data: any) => callback(data)
+    const handler = (_: unknown, data: PushStepProgress & { projectPath: string }) => callback(data)
     ipcRenderer.on('push:progress', handler)
     return () => {
       ipcRenderer.removeListener('push:progress', handler)
+    }
+  },
+
+  onUserChanged: (callback) => {
+    const handler = (_: unknown, user: GitHubUser | null) => callback(user)
+    ipcRenderer.on('github:user-changed', handler)
+    return () => {
+      ipcRenderer.removeListener('github:user-changed', handler)
     }
   },
 }

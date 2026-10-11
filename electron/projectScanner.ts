@@ -4,6 +4,31 @@ import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { Project, GitHubUser } from './types'
 
+/** Tarama sırasında atlanacak ağır klasörler */
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '$RECYCLE.BIN',
+  'System Volume Information',
+  'dist',
+  'build',
+  'out',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'env',
+  '.next',
+  '.nuxt',
+  '.cache',
+  'coverage',
+  'vendor',
+  'obj',
+  'bin',
+])
+
+/** Eşzamanlı çalıştırılacak azami proje sayısı (git süreçlerini ezmemek için) */
+const SCAN_CONCURRENCY = 6
+
 export class ProjectScanner {
   constructor(
     private gitService: GitService,
@@ -16,25 +41,33 @@ export class ProjectScanner {
   public async scanSingleProject(
     projectPath: string,
     currentUser: GitHubUser | null,
-    githubToken?: string
+    githubToken?: string,
+    options: { refreshRemote?: boolean } = {}
   ): Promise<Project> {
-    const name = path.basename(projectPath)
+    const refreshRemote = options.refreshRemote !== false
+    const name = path.basename(projectPath) || 'project'
+    const cleanName = this.gitService.sanitizeRepoName(name)
     const isGit = this.gitService.isGitRepo(projectPath)
     const techStack = this.gitService.detectTechStack(projectPath)
     const hasGitIgnore = this.gitService.hasGitIgnore(projectPath)
-    const sensitiveFiles = await this.gitService.scanSensitiveFiles(projectPath)
+
+    // Git değilse hassas dosya taraması check-ignore gerektirmez (check-ignore git ister)
+    const sensitiveFiles = isGit
+      ? await this.gitService.scanSensitiveFiles(projectPath)
+      : await this.scanSensitiveFilesNonGit(projectPath)
 
     if (!isGit) {
-      // Check if user has repo on GitHub with the same name
       let githubExists: boolean | null = null
       let githubHtmlUrl: string | null = null
       if (currentUser && githubToken) {
-        const check = await this.githubService.checkRepoExists(currentUser.login, name, githubToken)
+        const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
         githubExists = check.exists
         if (check.exists && check.htmlUrl) {
           githubHtmlUrl = check.htmlUrl
         }
       }
+
+      const nonGitOversized = await this.gitService.checkOversizedFiles(projectPath, [])
 
       return {
         path: projectPath,
@@ -45,97 +78,130 @@ export class ProjectScanner {
         remoteUrl: null,
         hasRemote: false,
         githubOwner: currentUser?.login || null,
-        githubRepo: name,
+        githubRepo: cleanName,
         githubExists,
         githubHtmlUrl,
         githubMatchStatus: 'not_git',
         changesCount: 0,
         aheadCount: 0,
         behindCount: 0,
+        hasUpstream: false,
         status: 'not_git',
         changedFiles: [],
         lastCommit: null,
         sensitiveFilesFound: sensitiveFiles,
         hasGitIgnore,
+        oversizedFiles: nonGitOversized.length > 0 ? nonGitOversized : undefined,
         updatedAt: Date.now(),
       }
     }
 
-    // Is Git Repository
     const branch = await this.gitService.getBranch(projectPath)
     const remoteInfo = await this.gitService.getRemoteInfo(projectPath)
     const changedFiles = await this.gitService.getStatus(projectPath)
-    const { ahead, behind } = await this.gitService.getAheadBehind(projectPath)
+
+    // Uzak referansları tazele: "behind" sayısı aksi halde eski origin/<branch>
+    // verisine göre hesaplanır ve hep 0 görünürdü.
+    if (refreshRemote && remoteInfo.hasRemote) {
+      await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login)
+    }
+
+    const { ahead, behind, hasUpstream } = await this.gitService.getAheadBehind(projectPath, branch)
     const lastCommit = await this.gitService.getLastCommit(projectPath)
 
     let githubExists: boolean | null = null
     let githubHtmlUrl: string | null = null
     let githubMatchStatus: Project['githubMatchStatus'] = 'unknown'
+    let isRemoteEmpty: boolean = false
     let mismatchDetails: Project['mismatchDetails'] = undefined
+    let scanError: string | undefined = undefined
 
     if (remoteInfo.hasRemote && remoteInfo.githubOwner && remoteInfo.githubRepo) {
-      // Remote points to GitHub
+      const cleanRepo = this.gitService.sanitizeRepoName(remoteInfo.githubRepo)
+
       if (githubToken) {
-        const check = await this.githubService.checkRepoExists(
+        const check = await this.githubService.checkRepoExistsCached(
           remoteInfo.githubOwner,
-          remoteInfo.githubRepo,
+          cleanRepo,
           githubToken
         )
         githubExists = check.exists
-        githubHtmlUrl = check.htmlUrl || `https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}`
+        githubHtmlUrl =
+          check.htmlUrl || `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
+        if (check.isEmpty !== undefined) {
+          isRemoteEmpty = check.isEmpty
+        }
 
-        if (check.exists) {
+        if (check.exists === true) {
           githubMatchStatus = 'matched'
-        } else {
+        } else if (check.exists === false) {
           githubMatchStatus = 'not_on_github'
+        } else {
+          // Ağ hatası / rate limit: "yok" demek DEĞİL, doğrulanamadı
+          githubMatchStatus = 'unverified'
+          scanError = check.error
         }
       } else {
-        githubHtmlUrl = `https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}`
-        githubMatchStatus = 'matched'
+        githubHtmlUrl = `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
+        githubMatchStatus = 'unverified'
       }
 
-      // Check if remote owner differs from current user and user also has a repo with this name
-      if (currentUser && remoteInfo.githubOwner.toLowerCase() !== currentUser.login.toLowerCase()) {
-        const userRepoCheck = await this.githubService.checkRepoExists(currentUser.login, name, githubToken)
-        if (userRepoCheck.exists) {
+      // Remote sahibi farklıysa ve kullanıcının aynı isimli başka bir deposu varsa uyar
+      if (
+        currentUser &&
+        githubToken &&
+        remoteInfo.githubOwner.toLowerCase() !== currentUser.login.toLowerCase()
+      ) {
+        const userRepoCheck = await this.githubService.checkRepoExistsCached(
+          currentUser.login,
+          cleanName,
+          githubToken
+        )
+        if (userRepoCheck.exists === true) {
           mismatchDetails = {
-            localRemote: `${remoteInfo.githubOwner}/${remoteInfo.githubRepo}`,
-            suggestedRepo: `${currentUser.login}/${name}`,
+            localRemote: `${remoteInfo.githubOwner}/${cleanRepo}`,
+            suggestedRepo: `${currentUser.login}/${cleanName}`,
           }
           githubMatchStatus = 'different_remote'
         }
       }
     } else if (remoteInfo.hasRemote) {
-      // Non-GitHub remote (e.g. Gitlab/Bitbucket or custom)
+      // GitHub dışı remote (GitLab, Bitbucket, özel sunucu...)
       githubMatchStatus = 'different_remote'
     } else {
-      // No remote configured
       githubMatchStatus = 'no_remote'
       if (currentUser && githubToken) {
-        // Check if user has matching repo on GitHub
-        const check = await this.githubService.checkRepoExists(currentUser.login, name, githubToken)
-        if (check.exists) {
+        const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
+        if (check.exists === true) {
           githubExists = true
-          githubHtmlUrl = check.htmlUrl || null
+          githubHtmlUrl = check.htmlUrl || `https://github.com/${currentUser.login}/${cleanName}`
           mismatchDetails = {
             localRemote: 'Yok',
-            suggestedRepo: `${currentUser.login}/${name}`,
+            suggestedRepo: `${currentUser.login}/${cleanName}`,
           }
         }
       }
     }
 
-    // Determine high-level project status
-    let status: Project['status'] = 'clean'
+    // Yüksek seviye proje durumu
+    let status: Project['status']
     if (!remoteInfo.hasRemote) {
       status = 'no_remote'
     } else if (githubMatchStatus === 'not_on_github') {
       status = 'not_on_github'
-    } else if (changedFiles.length > 0 || ahead > 0) {
+    } else if (ahead > 0 && behind > 0) {
+      status = 'diverged'
+    } else if (behind > 0) {
+      status = 'behind'
+    } else if (ahead > 0) {
+      status = 'ahead'
+    } else if (changedFiles.length > 0) {
       status = 'has_changes'
     } else {
       status = 'clean'
     }
+
+    const gitOversized = await this.gitService.checkOversizedFiles(projectPath, changedFiles)
 
     return {
       path: projectPath,
@@ -146,21 +212,46 @@ export class ProjectScanner {
       remoteUrl: remoteInfo.remoteUrl,
       hasRemote: remoteInfo.hasRemote,
       githubOwner: remoteInfo.githubOwner,
-      githubRepo: remoteInfo.githubRepo,
+      githubRepo: remoteInfo.githubRepo
+        ? this.gitService.sanitizeRepoName(remoteInfo.githubRepo)
+        : null,
       githubExists,
       githubHtmlUrl,
       githubMatchStatus,
+      isRemoteEmpty,
       mismatchDetails,
       changesCount: changedFiles.length,
       aheadCount: ahead,
       behindCount: behind,
+      hasUpstream,
       status,
       changedFiles,
       lastCommit,
       sensitiveFilesFound: sensitiveFiles,
       hasGitIgnore,
+      oversizedFiles: gitOversized.length > 0 ? gitOversized : undefined,
+      error: scanError,
       updatedAt: Date.now(),
     }
+  }
+
+  /**
+   * Git olmayan klasörlerde hassas dosya kontrolü (git'e ihtiyaç duymaz)
+   */
+  private async scanSensitiveFilesNonGit(projectPath: string): Promise<string[]> {
+    const found: string[] = []
+    try {
+      const entries = fs.readdirSync(projectPath, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isFile()) continue
+        if (this.gitService.isSensitivePath(entry.name)) {
+          found.push(entry.name)
+        }
+      }
+    } catch {
+      // okunamayan klasörler
+    }
+    return found.sort()
   }
 
   /**
@@ -169,49 +260,91 @@ export class ProjectScanner {
   public async scanDirectory(
     rootDir: string,
     currentUser: GitHubUser | null,
-    githubToken?: string
+    githubToken?: string,
+    options: { refreshRemote?: boolean } = {}
   ): Promise<Project[]> {
-    if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+    if (!rootDir || !fs.existsSync(rootDir)) return []
+    try {
+      if (!fs.statSync(rootDir).isDirectory()) return []
+    } catch {
       return []
     }
 
-    const entries = fs.readdirSync(rootDir, { withFileTypes: true })
-    const subDirs: string[] = []
+    const targets: string[] = []
 
-    // If rootDir itself is a git repo, return it directly
+    // Kök dizin kendisi bir repo ise onu da dahil et
     if (this.gitService.isGitRepo(rootDir)) {
-      const proj = await this.scanSingleProject(rootDir, currentUser, githubToken)
-      return [proj]
+      targets.push(rootDir)
     }
 
-    // Otherwise scan immediate child directories
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(rootDir, { withFileTypes: true })
+    } catch {
+      return []
+    }
+
     for (const entry of entries) {
-      // Ignore hidden directories like .git, .idea, .vscode, node_modules, etc.
-      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === '$RECYCLE.BIN') {
-        continue
+      const name = entry.name
+      if (name.startsWith('.')) continue
+      if (IGNORED_DIRS.has(name) || IGNORED_DIRS.has(name.toLowerCase())) continue
+
+      let isDir = entry.isDirectory()
+      // Sembolik bağlantı / junction takip et (entry.isDirectory() bağlantılarda false döner)
+      if (!isDir && entry.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(path.join(rootDir, name)).isDirectory()
+        } catch {
+          isDir = false
+        }
       }
 
-      if (entry.isDirectory()) {
-        subDirs.push(path.join(rootDir, entry.name))
+      if (isDir) {
+        targets.push(path.join(rootDir, name))
       }
     }
 
-    // Scan concurrently with reasonable batch size
+    // Sınırlı eşzamanlılık - çok fazla git süreci sistemi yorar
     const projects: Project[] = []
-    const promises = subDirs.map((dir) => this.scanSingleProject(dir, currentUser, githubToken))
-    const results = await Promise.allSettled(promises)
+    const queue = [...targets]
+    const refreshRemote = options.refreshRemote !== false
 
-    for (const res of results) {
-      if (res.status === 'fulfilled') {
-        projects.push(res.value)
+    const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const dir = queue.shift()
+        if (!dir) break
+        // İlk açılışta uzak referansları tazelemek yerine lokal veriyi göster;
+        // kullanıcı yenilediğinde veya arka plan taramasında güncel durum gelsin.
+        // (Açılışta 100 proje için 100 fetch = çok yavaş açılış)
+        try {
+          const project = await this.scanSingleProject(dir, currentUser, githubToken, {
+            refreshRemote,
+          })
+          projects.push(project)
+        } catch (err) {
+          console.error(`Proje taranamadı: ${dir}`, err)
+        }
       }
+    })
+
+    await Promise.all(workers)
+
+    // Öncelik: aksiyon gerektirenler önce, sonra alfabetik
+    const priority = (p: Project): number => {
+      if (p.sensitiveFilesFound.length > 0) return 0
+      if (!p.isGitRepo) return 1
+      if (!p.hasRemote) return 2
+      if (p.githubMatchStatus === 'not_on_github') return 2
+      if (p.status === 'diverged' || p.status === 'behind') return 3
+      if (p.changesCount > 0 || p.aheadCount > 0) return 4
+      return 5
     }
 
-    // Sort: projects with changes or actions first, then alphabetically
     projects.sort((a, b) => {
-      if (a.changesCount > 0 && b.changesCount === 0) return -1
-      if (b.changesCount > 0 && a.changesCount === 0) return 1
-      return a.name.localeCompare(b.name)
+      const pa = priority(a)
+      const pb = priority(b)
+      if (pa !== pb) return pa - pb
+      return a.name.localeCompare(b.name, 'tr')
     })
 
     return projects

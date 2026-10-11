@@ -13,7 +13,39 @@ export interface LastCommit {
   date: string
 }
 
-export type TechStack = 'Node.js' | 'Python' | '.NET' | 'Go' | 'Rust' | 'Java' | 'PHP' | 'Web' | 'General'
+export type TechStack =
+  | 'Node.js'
+  | 'Python'
+  | '.NET'
+  | 'Go'
+  | 'Rust'
+  | 'Java'
+  | 'PHP'
+  | 'Ruby'
+  | 'Flutter'
+  | 'Dart'
+  | 'Web'
+  | 'General'
+
+export type ProjectStatus =
+  | 'clean'
+  | 'has_changes'
+  | 'ahead'
+  | 'behind'
+  | 'diverged'
+  | 'no_remote'
+  | 'not_on_github'
+  | 'not_git'
+  | 'error'
+
+export type GitHubMatchStatus =
+  | 'matched'
+  | 'not_on_github'
+  | 'different_remote'
+  | 'no_remote'
+  | 'not_git'
+  | 'unknown'
+  | 'unverified'
 
 export interface Project {
   path: string
@@ -27,7 +59,7 @@ export interface Project {
   githubRepo: string | null
   githubExists: boolean | null
   githubHtmlUrl: string | null
-  githubMatchStatus: 'matched' | 'not_on_github' | 'different_remote' | 'no_remote' | 'not_git' | 'unknown'
+  githubMatchStatus: GitHubMatchStatus
   mismatchDetails?: {
     localRemote: string
     suggestedRepo: string
@@ -35,11 +67,18 @@ export interface Project {
   changesCount: number
   aheadCount: number
   behindCount: number
-  status: 'clean' | 'has_changes' | 'ahead' | 'no_remote' | 'not_on_github' | 'not_git' | 'error'
+  /** Yerel branch'in upstream (tracking) dalı var mı? */
+  hasUpstream: boolean
+  status: ProjectStatus
   changedFiles: ChangedFile[]
   lastCommit: LastCommit | null
   sensitiveFilesFound: string[]
   hasGitIgnore: boolean
+  /** 100 MB üzeri dosyalar (GitHub'ın reddettiği boyut) */
+  oversizedFiles?: { path: string; size: number }[]
+  /** Uzak repo GitHub'da oluşturulmuş ama henüz hiç commit yok (boş) */
+  isRemoteEmpty?: boolean
+  /** Tarama sırasında oluşan hata (erişim izni vb.) */
   error?: string
   updatedAt: number
 }
@@ -47,6 +86,7 @@ export interface Project {
 export interface GitHubUser {
   login: string
   name: string
+  email?: string
   avatarUrl: string
   htmlUrl: string
   publicRepos: number
@@ -69,7 +109,6 @@ export interface ActivityLog {
   status: 'success' | 'failed'
   details: string
 }
-
 export type ReleaseType = 'stable' | 'prerelease' | 'draft'
 
 export interface CreateReleaseOptions {
@@ -107,6 +146,10 @@ export interface AppSettings {
   openBrowserAfterPush: boolean
   defaultCommitPrefix: string
   defaultVisibility: 'private' | 'public'
+  /** GitHub OAuth App Client ID (tarayıcıyla giriş / Device Flow için) */
+  oauthClientId: string
+  /** Windows Credential Manager'ın UI açıp bekletmesini engelle */
+  disableWindowsCredentialManager: boolean
 }
 
 export interface GitInstallInfo {
@@ -114,5 +157,7 @@ export interface GitInstallInfo {
   version: string
   path: string
   error?: string
+  /** Taranan klasörlerde "dubious ownership" hatası alındı mı? */
+  hasOwnershipWarning?: boolean
 }
 

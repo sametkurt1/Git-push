@@ -3,6 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      CSP: renderer'da yalnızca kendi kaynaklarımıza izin veriyoruz.
+      connect-src 'none' -> renderer hiçbir şekilde doğrudan ağa bağlanamaz;
+      tüm GitHub iletişimi main process üzerinden execFile / fetch ile yapılır.
+      (Bu, main process'te kullanıcı verisini renderer'a sızdırmaz.)
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://avatars.githubusercontent.com; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
     <title>GitHub Push Manager</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

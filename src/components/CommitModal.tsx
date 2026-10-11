@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import {
   X,
   ArrowUpRight,
@@ -8,15 +8,21 @@ import {
   Loader2,
   FileCode,
   Terminal,
+  GitPullRequestArrow,
+  CloudOff,
 } from 'lucide-react'
 import { Project, PushStepProgress } from '../../electron/types'
+import type { FormattedGitError } from '../../electron/preload'
 import { getStatusBadgeInfo } from '../utils/formatters'
 
 interface CommitModalProps {
   project: Project
   isOpen: boolean
   onClose: () => void
-  onPush: (projectPath: string, commitMessage: string) => Promise<{ success: boolean; error?: any }>
+  onPush: (
+    projectPath: string,
+    commitMessage: string
+  ) => Promise<{ success: boolean; error?: FormattedGitError }>
   onAddEnvToGitIgnore: (projectPath: string) => Promise<boolean>
   progress?: PushStepProgress | null
 }
@@ -32,45 +38,79 @@ export const CommitModal: React.FC<CommitModalProps> = ({
   const [commitMessage, setCommitMessage] = useState('')
   const [ignoreWarningBypassed, setIgnoreWarningBypassed] = useState(false)
   const [isPushing, setIsPushing] = useState(false)
-  const [pushResult, setPushResult] = useState<{ success: boolean; error?: any } | null>(null)
+  const [pushResult, setPushResult] = useState<{ success: boolean; error?: FormattedGitError } | null>(null)
   const [showRawError, setShowRawError] = useState(false)
 
+  // Modal her açıldığında sıfırlanır. `project` referansı her taramada değiştiği
+  // için yalnızca yol ve açık/kapalı durumuna bağlıdır.
+  const projectPath = project.path
   useEffect(() => {
-    if (isOpen) {
-      setCommitMessage(`Update ${project.name}`)
-      setIgnoreWarningBypassed(false)
-      setIsPushing(false)
-      setPushResult(null)
-      setShowRawError(false)
-    }
-  }, [isOpen, project])
+    if (!isOpen) return
+    setCommitMessage(`Update ${project.name}`)
+    setIgnoreWarningBypassed(false)
+    setIsPushing(false)
+    setPushResult(null)
+    setShowRawError(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, projectPath])
 
-  if (!isOpen) return null
+  const handleClose = useCallback(() => {
+    if (isPushing) return
+    onClose()
+  }, [isPushing, onClose])
+
+  // ESC ile kapatma
+  useEffect(() => {
+    if (!isOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isOpen, handleClose])
 
   const hasSensitiveFiles =
-    project.sensitiveFilesFound && project.sensitiveFilesFound.length > 0 && !ignoreWarningBypassed
+    !!project.sensitiveFilesFound?.length && !ignoreWarningBypassed
 
   const handlePushSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (hasSensitiveFiles) return
+    if (hasSensitiveFiles || isPushing) return
+    if (!commitMessage.trim()) return
 
     setIsPushing(true)
     setPushResult(null)
-    const result = await onPush(project.path, commitMessage)
-    setPushResult(result)
-    setIsPushing(false)
-    if (result.success) {
-      // Auto close after 1.8s
-      setTimeout(() => {
-        onClose()
-      }, 1800)
+    try {
+      const result = await onPush(project.path, commitMessage.trim())
+      setPushResult(result)
+      if (result.success) {
+        window.setTimeout(() => onClose(), 1800)
+      }
+    } catch (err: any) {
+      setPushResult({
+        success: false,
+        error: {
+          title: 'Push Başarısız',
+          message: err?.message || 'Beklenmeyen bir hata oluştu.',
+          suggestions: [],
+          rawStderr: '',
+        },
+      })
+    } finally {
+      setIsPushing(false)
     }
   }
 
   const handleAddEnv = async () => {
-    await onAddEnvToGitIgnore(project.path)
-    setIgnoreWarningBypassed(true)
+    const ok = await onAddEnvToGitIgnore(project.path)
+    // Başarılıysa uyarıyı kapat; başarısızsa uyarı kalır (veri kaybı riski)
+    if (ok) setIgnoreWarningBypassed(true)
   }
+
+  // Push sonrası ilerleme adımı
+  const stepOrder = ['validating', 'git_add', 'git_commit', 'git_push', 'completed'] as const
+  const currentStepIndex = progress ? stepOrder.indexOf(progress.step as any) : -1
+
+  if (!isOpen) return null
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fade-in">
@@ -82,12 +122,15 @@ export const CommitModal: React.FC<CommitModalProps> = ({
               <ArrowUpRight className="w-5 h-5 text-amber-400" />
               <span>Değişiklikleri GitHub'a Gönder</span>
             </h2>
-            <p className="text-xs text-slate-400 font-mono mt-0.5">{project.name} ({project.gitBranch || 'main'})</p>
+            <p className="text-xs text-slate-400 font-mono mt-0.5">
+              {project.name} ({project.gitBranch || 'branch yok'})
+            </p>
           </div>
           <button
-            onClick={onClose}
+            onClick={handleClose}
             disabled={isPushing}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors disabled:opacity-40"
+            title="Kapat"
           >
             <X className="w-5 h-5" />
           </button>
@@ -95,16 +138,19 @@ export const CommitModal: React.FC<CommitModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
-          {/* Sensitive files warning banner */}
+          {/* Hassas dosya uyarısı */}
           {hasSensitiveFiles && (
             <div className="p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs space-y-2.5">
               <div className="flex items-start gap-2.5">
                 <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="font-bold text-rose-300 text-sm">⚠ Hassas Dosya Tespit Edildi!</h4>
+                  <h4 className="font-bold text-rose-300 text-sm">Hassas Dosya Tespit Edildi!</h4>
                   <p className="text-rose-200/90 mt-1 leading-relaxed">
-                    Projede hassas ortam değişkenleri veya gizli anahtarlar ({project.sensitiveFilesFound.join(', ')}) bulundu.
-                    Bu dosyalar GitHub'a gönderilmemelidir.
+                    Projede hassas ortam değişkenleri veya gizli anahtarlar (
+                    {project.sensitiveFilesFound.slice(0, 4).join(', ')}
+                    {project.sensitiveFilesFound.length > 4 &&
+                      ` +${project.sensitiveFilesFound.length - 4} dosya daha`}
+                    ) bulundu. Bu dosyalar GitHub'a gönderilmemelidir.
                   </p>
                 </div>
               </div>
@@ -127,12 +173,44 @@ export const CommitModal: React.FC<CommitModalProps> = ({
             </div>
           )}
 
-          {/* Changed files summary */}
+          {/* GitHub bağlantısı yok uyarısı */}
+          {!project.hasRemote && (
+            <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs space-y-2">
+              <div className="flex items-start gap-2.5">
+                <CloudOff className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h4 className="font-bold text-amber-300 text-sm">GitHub Bağlantısı Yok</h4>
+                  <p className="text-amber-200/90 mt-1">
+                    Bu projede tanımlı bir remote bulunmuyor. Push öncesinde projeyi bir GitHub deposuna
+                    bağlamanız gerekiyor.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Remote'da fazladan commit varsa */}
+          {project.behindCount > 0 && (
+            <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-xs flex items-start gap-2.5">
+              <GitPullRequestArrow className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+              <div>
+                <h4 className="font-bold text-cyan-300 text-sm">
+                  Uzak depoda {project.behindCount} commit sizde yok
+                </h4>
+                <p className="text-cyan-200/90 mt-1">
+                  Push sırasında uzak depodaki değişiklikler otomatik olarak alınıp (rebase) tekrar
+                  denenecektir.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Değişiklik listesi */}
           <div>
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                 <FileCode className="w-4 h-4 text-indigo-400" />
-                Pushlanacak Değişiklikler ({project.changedFiles.length} dosya)
+                Pushlanacak Değişiklikler ({project.changesCount} dosya)
               </span>
               {project.aheadCount > 0 && (
                 <span className="text-[11px] font-mono text-cyan-400 bg-cyan-500/10 px-2 py-0.5 rounded-md border border-cyan-500/20">
@@ -144,14 +222,19 @@ export const CommitModal: React.FC<CommitModalProps> = ({
             <div className="bg-[#0b0f19] border border-white/[0.06] rounded-xl max-h-48 overflow-y-auto divide-y divide-white/[0.04] p-1 font-mono text-xs">
               {project.changedFiles.length === 0 ? (
                 <div className="p-3 text-center text-slate-500 italic">
-                  İşlenmemiş çalışma alanı değişikliği yok (önceki commitler pushlanabilir).
+                  Çalışma alanında değişiklik yok.
+                  {project.aheadCount > 0
+                    ? ' Önceki commitler pushlanabilir.'
+                    : project.hasRemote
+                      ? ' Her şey güncel görünüyor.'
+                      : ' Henüz hiçbir şey commit edilmedi.'}
                 </div>
               ) : (
                 project.changedFiles.map((file, idx) => {
                   const badge = getStatusBadgeInfo(file.status)
                   return (
                     <div
-                      key={idx}
+                      key={`${file.path}-${idx}`}
                       className="flex items-center justify-between gap-3 px-3 py-1.5 hover:bg-white/[0.02] text-slate-300"
                     >
                       <span className="truncate flex-1" title={file.path}>
@@ -160,7 +243,7 @@ export const CommitModal: React.FC<CommitModalProps> = ({
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold border shrink-0 ${badge.color}`}
                       >
-                        {file.status} {badge.label}
+                        {badge.label}
                       </span>
                     </div>
                   )
@@ -169,7 +252,7 @@ export const CommitModal: React.FC<CommitModalProps> = ({
             </div>
           </div>
 
-          {/* Real-time Push Status Visualization */}
+          {/* Gerçek Zamanlı İlerleme */}
           {isPushing && progress && (
             <div className="p-4 rounded-xl bg-indigo-950/40 border border-indigo-500/30 space-y-3">
               <div className="flex items-center justify-between text-xs">
@@ -185,31 +268,51 @@ export const CommitModal: React.FC<CommitModalProps> = ({
                   style={{ width: `${progress.percent}%` }}
                 />
               </div>
+              <div className="flex items-center justify-between text-[10px] text-slate-500">
+                {['validating', 'git_add', 'git_commit', 'git_push', 'completed'].map((step, i) => (
+                  <span
+                    key={step}
+                    className={
+                      i <= currentStepIndex ? 'text-indigo-400 font-semibold' : 'text-slate-600'
+                    }
+                  >
+                    {step === 'validating'
+                      ? 'Kontrol'
+                      : step === 'git_add'
+                        ? 'Sahnele'
+                        : step === 'git_commit'
+                          ? 'Commit'
+                          : step === 'git_push'
+                            ? 'Push'
+                            : 'Bitti'}
+                  </span>
+                ))}
+              </div>
             </div>
           )}
 
-          {/* Success state */}
+          {/* Başarı */}
           {pushResult?.success && (
             <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-3">
               <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
               <div>
-                <p className="font-bold text-sm">✓ Başarıyla Pushlandı</p>
+                <p className="font-bold text-sm">Başarıyla Pushlandı</p>
                 <p className="text-emerald-200/80 mt-0.5">GitHub repository güncel.</p>
               </div>
             </div>
           )}
 
-          {/* Error state */}
+          {/* Hata */}
           {pushResult && !pushResult.success && pushResult.error && (
             <div className="p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs space-y-2.5">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
                 <div className="flex-1">
-                  <h4 className="font-bold text-rose-300 text-sm">{pushResult.error.title || 'Push Başarısız Oldu'}</h4>
-                  <p className="text-rose-200/90 mt-1 leading-relaxed">
-                    {pushResult.error.message}
-                  </p>
-                  {pushResult.error.suggestions && (
+                  <h4 className="font-bold text-rose-300 text-sm">
+                    {pushResult.error.title || 'Push Başarısız Oldu'}
+                  </h4>
+                  <p className="text-rose-200/90 mt-1 leading-relaxed">{pushResult.error.message}</p>
+                  {pushResult.error.suggestions?.length > 0 && (
                     <ul className="list-disc list-inside mt-2 space-y-1 text-rose-300/80">
                       {pushResult.error.suggestions.map((sug: string, i: number) => (
                         <li key={i}>{sug}</li>
@@ -239,7 +342,7 @@ export const CommitModal: React.FC<CommitModalProps> = ({
             </div>
           )}
 
-          {/* Commit Message input */}
+          {/* Commit mesajı + aksiyonlar */}
           {!pushResult?.success && (
             <form onSubmit={handlePushSubmit} className="space-y-4 pt-1">
               <div>
@@ -252,24 +355,24 @@ export const CommitModal: React.FC<CommitModalProps> = ({
                   onChange={(e) => setCommitMessage(e.target.value)}
                   placeholder="Değişiklikleri açıklayan bir mesaj girin..."
                   disabled={isPushing}
+                  maxLength={200}
                   className="w-full bg-[#0b0f19] border border-white/[0.1] focus:border-indigo-500 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-indigo-500/50 transition-all font-sans"
                   required
                 />
               </div>
 
-              {/* Actions */}
               <div className="flex items-center justify-end gap-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={handleClose}
                   disabled={isPushing}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors"
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors disabled:opacity-50"
                 >
                   İptal
                 </button>
                 <button
                   type="submit"
-                  disabled={isPushing || hasSensitiveFiles || !commitMessage.trim()}
+                  disabled={isPushing || hasSensitiveFiles || !commitMessage.trim() || !project.hasRemote}
                   className="flex items-center gap-2 px-5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isPushing ? (

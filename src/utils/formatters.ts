@@ -26,11 +26,24 @@ export function getStatusBadgeInfo(status: string) {
       return { label: 'Silindi', color: 'bg-rose-500/20 text-rose-300 border-rose-500/30' }
     case 'R':
       return { label: 'Yeniden Adlandırıldı', color: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' }
+    case 'C':
+      return { label: 'Kopyalandı', color: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' }
+    case 'U':
+      return { label: 'Çakışma (merge)', color: 'bg-orange-500/20 text-orange-300 border-orange-500/30' }
     case '??':
       return { label: 'Yeni (Takip Edilmiyor)', color: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' }
     default:
       return { label: 'Değişiklik', color: 'bg-slate-500/20 text-slate-300 border-slate-500/30' }
   }
+}
+
+/**
+ * Çok satırlı metni kısaltır - UI'da uzun hata mesajlarını taşırmak için
+ */
+export function truncate(text: string, max = 80): string {
+  if (!text) return ''
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`
 }
 
 export function getTechStackColor(tech: string) {
@@ -47,6 +60,14 @@ export function getTechStackColor(tech: string) {
       return 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
     case 'Java':
       return 'bg-red-500/10 text-red-400 border-red-500/20'
+    case 'PHP':
+      return 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'
+    case 'Ruby':
+      return 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+    case 'Flutter':
+      return 'bg-sky-500/10 text-sky-400 border-sky-500/20'
+    case 'Dart':
+      return 'bg-teal-500/10 text-teal-400 border-teal-500/20'
     case 'Web':
       return 'bg-orange-500/10 text-orange-400 border-orange-500/20'
     default:

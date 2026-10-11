@@ -1,5 +1,18 @@
 import React from 'react'
-import { X, History, CheckCircle2, XCircle, Trash2, ShieldCheck, PlusCircle, Link2, ArrowUpRight } from 'lucide-react'
+import {
+  X,
+  History,
+  CheckCircle2,
+  XCircle,
+  Trash2,
+  ShieldCheck,
+  PlusCircle,
+  Link2,
+  ArrowUpRight,
+  FileCode,
+  GitBranch,
+  Rocket,
+} from 'lucide-react'
 import { ActivityLog } from '../../electron/types'
 import { formatRelativeTime } from '../utils/formatters'
 
@@ -28,8 +41,35 @@ export const ActivityHistoryModal: React.FC<ActivityHistoryModalProps> = ({
         return <Link2 className="w-4 h-4 text-cyan-400" />
       case 'env_protected':
         return <ShieldCheck className="w-4 h-4 text-amber-400" />
+      case 'gitignore_created':
+        return <FileCode className="w-4 h-4 text-slate-400" />
+      case 'init_git':
+        return <GitBranch className="w-4 h-4 text-slate-400" />
+      case 'release':
+        return <Rocket className="w-4 h-4 text-violet-400" />
       default:
         return <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+    }
+  }
+
+  const getActionLabel = (action: ActivityLog['action']): string => {
+    switch (action) {
+      case 'push':
+        return 'Push'
+      case 'create_repo':
+        return 'Repo Oluşturuldu'
+      case 'connect_remote':
+        return 'Remote Bağlandı'
+      case 'env_protected':
+        return 'Hassas Dosya Korundu'
+      case 'gitignore_created':
+        return '.gitignore Oluşturuldu'
+      case 'init_git':
+        return 'Git Başlatıldı'
+      case 'release':
+        return 'Release'
+      default:
+        return 'İşlem'
     }
   }
 
@@ -87,11 +127,16 @@ export const ActivityHistoryModal: React.FC<ActivityHistoryModalProps> = ({
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-slate-200 truncate">{log.projectName}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
+                        {getActionLabel(log.action)}
+                      </span>
                       <span className="text-[11px] text-slate-500 shrink-0">
                         {formatRelativeTime(log.timestamp)}
                       </span>
                     </div>
-                    <p className="text-slate-400 mt-0.5 leading-relaxed truncate">{log.details}</p>
+                    <p className="text-slate-400 mt-0.5 leading-relaxed line-clamp-2" title={log.details}>
+                    {log.details}
+                  </p>
                   </div>
                 </div>
               )

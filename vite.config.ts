@@ -36,6 +36,25 @@ export default defineConfig({
           },
         },
       },
+      // Test suite'inin gerçek GitService/ProjectScanner kodunu CJS olarak yüklemesi için
+      {
+        entry: 'test/entry.ts',
+        vite: {
+          build: {
+            outDir: 'dist-electron',
+            lib: {
+              entry: 'test/entry.ts',
+              formats: ['cjs'],
+              fileName: () => 'test-entry.cjs',
+            },
+            rollupOptions: {
+              external: ['electron'],
+            },
+            minify: false,
+            emptyOutDir: false,
+          },
+        },
+      },
     ]),
     renderer(),
   ],

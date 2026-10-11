@@ -1,7 +1,78 @@
-import { execFile } from 'child_process'
+import { spawn, execFile, ChildProcess } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import { ChangedFile, GitInstallInfo, LastCommit, TechStack } from './types'
+
+/** Unit Separator - kullanılmayan güvenli ayırıcı (commit mesajlarında "|" olabilir) */
+const SEP = '\x1f'
+
+/** GitHub'ın kesin dosya boyutu sınırı (bu boyutun üzerindeki dosyalar push'u reddettirir) */
+export const GITHUB_FILE_LIMIT_BYTES = 100 * 1024 * 1024
+
+/** Varsayılan git komutu zaman aşımı */
+const DEFAULT_TIMEOUT_MS = 120_000
+/** Push gibi büyük veri taşıyan komutlar için zaman aşımı */
+export const NETWORK_TIMEOUT_MS = 30 * 60_000
+
+export interface ExecOptions {
+  /** Zaman aşımı (ms). Varsayılan 120 sn. */
+  timeoutMs?: number
+  /** stdin'e yazılacak veri (verilirse stdin kapatılır) */
+  input?: string
+  /** stderr'den gelen her ilerleme parçası için çağrılır (\r ve \n ile bölünmüş) */
+  onStderr?: (line: string) => void
+  /** Etkileşime izin ver (Git Credential Manager tarayıcı/giriş penceresi açabilsin) */
+  interactive?: boolean
+  maxBuffer?: number
+}
+
+export interface OversizedFile {
+  path: string
+  size: number
+}
+
+/**
+ * Süreç AĞACINI sonlandırır.
+ * Windows'ta `git` aslında `cmd\git.exe` sarmalayıcısıdır; sadece onu öldürmek gerçek
+ * git.exe'yi (ve git-remote-https'i) arkada çalışır bırakır, pipe'lar açık kalır ve
+ * uygulama "pushlanıyor..." ekranında dakikalarca asılı kalırdı.
+ */
+function killTree(child: ChildProcess): void {
+  if (!child.pid) return
+  if (process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+    } catch {
+      child.kill()
+    }
+  } else {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * decodeURIComponent güvenli sarmalayıcı.
+ * "100% Off", "50% İndirim" gibi klasör adları URIError fırlatır ve tüm taramayı çökertir.
+ */
+function safeDecode(value: string): string {
+  if (!value) return ''
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+export interface AheadBehindResult {
+  ahead: number
+  behind: number
+  /** Yerel dalın bir upstream (tracking) dalı var mı? */
+  hasUpstream: boolean
+}
 
 export class GitService {
   private gitPath: string = 'git'
@@ -13,7 +84,7 @@ export class GitService {
   }
 
   public setGitPath(newPath: string) {
-    this.gitPath = newPath || 'git'
+    this.gitPath = newPath?.trim() || 'git'
   }
 
   public getGitPath(): string {
@@ -21,35 +92,178 @@ export class GitService {
   }
 
   /**
-   * Safely execute a git command without shell string evaluation
+   * Helper to scrub sensitive GitHub tokens from strings
    */
-  public exec(args: string[], cwd?: string, extraEnv?: Record<string, string>): Promise<{ stdout: string; stderr: string }> {
+  private sanitizeOutput(text: string): string {
+    if (!text) return ''
+    return text
+      .replace(/https?:\/\/[^\s/@]+@github\.com/gi, 'https://***@github.com')
+      .replace(/x-access-token:[^@\s"']+@/g, 'x-access-token:***@')
+      .replace(/gh[pousr]_[A-Za-z0-9_]{10,}/g, (m) => `${m.slice(0, 4)}***`)
+      .replace(/github_pat_[A-Za-z0-9_]{10,}/g, (m) => `${m.slice(0, 11)}***`)
+  }
+
+  /**
+   * Safely execute a git command without shell string evaluation.
+   * Tüm çağrılar env tabanlıdır; token'lar argv içine girmez.
+   *
+   * spawn kullanılır (execFile değil): zaman aşımında tüm süreç ağacı öldürülür,
+   * stdin verilebilir ve push ilerlemesi canlı okunabilir.
+   */
+  public exec(
+    args: string[],
+    cwd?: string,
+    extraEnv?: Record<string, string>,
+    executableOverride?: string,
+    opts: ExecOptions & { rawStdout?: boolean } = {}
+  ): Promise<{ stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
-      const options: { cwd?: string; env: NodeJS.ProcessEnv; windowsHide: boolean; maxBuffer: number } = {
-        cwd,
-        env: {
-          ...process.env,
-          LC_ALL: 'en_US.UTF-8',
-          GIT_TERMINAL_PROMPT: '0', // Do not hang on interactive terminal credentials prompt
-          ...extraEnv,
-        },
-        windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024,
+      const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+      const maxBuffer = opts.maxBuffer ?? 50 * 1024 * 1024
+
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        LC_ALL: 'en_US.UTF-8',
+        // Hiçbir komut konsol kimlik sorusunda sıkışıp kalmasın
+        GIT_TERMINAL_PROMPT: '0',
+        ...extraEnv,
+      }
+      if (opts.interactive) {
+        // Git Credential Manager kendi giriş penceresini/tarayıcıyı açabilsin
+        delete env.GCM_INTERACTIVE
+        delete env.GCM_MODALPROMPT
+      } else {
+        env.GCM_INTERACTIVE = 'Never'
+        env.GCM_MODALPROMPT = '0'
       }
 
-      execFile(this.gitPath, args, options, (error, stdout, stderr) => {
-        if (error) {
-          const formattedError = new Error(stderr || stdout || error.message)
-          ;(formattedError as any).code = error.code
-          ;(formattedError as any).stderr = stderr
-          ;(formattedError as any).stdout = stdout
-          ;(formattedError as any).rawError = error
-          reject(formattedError)
-        } else {
-          resolve({ stdout: stdout.trim(), stderr: stderr.trim() })
+      let child: ChildProcess
+      try {
+        child = spawn(executableOverride || this.gitPath, args, {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      } catch (spawnErr: any) {
+        const e = new Error(spawnErr?.message || 'Git başlatılamadı')
+        ;(e as any).code = spawnErr?.code
+        reject(e)
+        return
+      }
+
+      const outChunks: Buffer[] = []
+      const errChunks: Buffer[] = []
+      let outLen = 0
+      let errLen = 0
+      let timedOut = false
+      let overflow = false
+      let settled = false
+      let pendingProgress = ''
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        killTree(child)
+      }, timeoutMs)
+
+      child.stdout?.on('data', (d: Buffer) => {
+        outLen += d.length
+        if (outLen > maxBuffer) {
+          overflow = true
+          killTree(child)
+          return
+        }
+        outChunks.push(d)
+      })
+
+      child.stderr?.on('data', (d: Buffer) => {
+        errLen += d.length
+        if (errLen <= maxBuffer) errChunks.push(d)
+        if (opts.onStderr) {
+          pendingProgress += d.toString('utf8')
+          const parts = pendingProgress.split(/[\r\n]+/)
+          pendingProgress = parts.pop() || ''
+          for (const p of parts) {
+            const line = p.trim()
+            if (line) {
+              try {
+                opts.onStderr(this.sanitizeOutput(line))
+              } catch {
+                // ilerleme geri çağrısı hataları komutu bozmasın
+              }
+            }
+          }
         }
       })
+
+      if (opts.input !== undefined) {
+        child.stdin?.on('error', () => {})
+        child.stdin?.end(opts.input)
+      } else {
+        child.stdin?.end()
+      }
+
+      const finish = (code: number | null, spawnError?: any) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+
+        const rawStdout = Buffer.concat(outChunks).toString('utf8')
+        const cleanStdout = opts.rawStdout ? rawStdout : this.sanitizeOutput(rawStdout)
+        const cleanStderr = this.sanitizeOutput(Buffer.concat(errChunks).toString('utf8'))
+
+        if (spawnError || timedOut || overflow || code !== 0) {
+          let rawMessage: string
+          if (timedOut) {
+            rawMessage =
+              `Git komutu ${Math.round(timeoutMs / 1000)} saniye içinde tamamlanamadı ve durduruldu.\n` +
+              cleanStderr
+          } else if (overflow) {
+            rawMessage = 'Git komutu çok büyük çıktı üretti ve durduruldu.'
+          } else {
+            rawMessage =
+              cleanStderr ||
+              (opts.rawStdout ? '' : cleanStdout) ||
+              spawnError?.message ||
+              `Git komutu başarısız oldu (çıkış kodu ${code})`
+          }
+          const formattedError = new Error(this.sanitizeOutput(rawMessage).trim())
+          ;(formattedError as any).code = spawnError?.code ?? code
+          ;(formattedError as any).stderr = cleanStderr
+          ;(formattedError as any).stdout = opts.rawStdout ? '' : cleanStdout
+          ;(formattedError as any).timedOut = timedOut
+          ;(formattedError as any).rawError = spawnError
+          reject(formattedError)
+        } else {
+          // DİKKAT: stdout BURADA trim EDİLMEZ.
+          // `git status --porcelain -z` çıktısı " M path" gibi bir boşlukla başlar;
+          // trim() ilk karakteri (porcelain durum kodu) sessizce yutuyordu ve
+          // Türkçe karakterli yollarda ilk harf kayboluyordu.
+          // Çağıranlar kendi ihtiyacına göre .trim() uygular.
+          resolve({ stdout: cleanStdout, stderr: cleanStderr.trim() })
+        }
+      }
+
+      child.on('error', (err) => finish(null, err))
+      child.on('close', (code) => finish(code))
     })
+  }
+
+  /**
+   * Belirtilen yolun gerçekten çalışan bir git executable'ı olup olmadığını doğrular.
+   * `checkInstalled` fallback yolları denediği için burada KULLANILMAZ:
+   * yanlış yol verilmiş olsa bile sistemdeki gerçek git'i bulup "geçerli" derdi.
+   */
+  public async validateGitPath(candidate: string): Promise<{ valid: boolean; version: string }> {
+    const clean = candidate?.trim()
+    if (!clean) return { valid: false, version: '' }
+    try {
+      const { stdout } = await this.exec(['--version'], undefined, undefined, clean)
+      const match = stdout.trim().match(/git version ([\d.]+)/i)
+      return { valid: true, version: match ? match[1] : stdout.trim() }
+    } catch {
+      return { valid: false, version: '' }
+    }
   }
 
   /**
@@ -58,29 +272,30 @@ export class GitService {
   public async checkInstalled(): Promise<GitInstallInfo> {
     try {
       const { stdout } = await this.exec(['--version'])
-      const match = stdout.match(/git version ([\d.]+)/i)
-      const version = match ? match[1] : stdout
+      const clean = stdout.trim()
+      const match = clean.match(/git version ([\d.]+)/i)
       return {
         installed: true,
-        version,
+        version: match ? match[1] : clean,
         path: this.gitPath,
       }
     } catch (err: any) {
       // Try fallback common Windows git paths if default 'git' failed
-      const fallbacks = [
+      const candidates = [
         'C:\\Program Files\\Git\\cmd\\git.exe',
         'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
         path.join(process.env.LOCALAPPDATA || '', 'Programs\\Git\\cmd\\git.exe'),
-      ]
+        path.join(process.env.ProgramW6432 || '', 'Git\\cmd\\git.exe'),
+      ].filter(Boolean)
 
-      for (const fallback of fallbacks) {
+      for (const fallback of candidates) {
         if (fs.existsSync(fallback)) {
           try {
             this.gitPath = fallback
             const { stdout } = await this.exec(['--version'])
             return {
               installed: true,
-              version: stdout.replace(/^git version /i, ''),
+              version: stdout.trim().replace(/^git version /i, ''),
               path: fallback,
             }
           } catch {
@@ -89,57 +304,81 @@ export class GitService {
         }
       }
 
+      this.gitPath = 'git'
       return {
         installed: false,
         version: '',
         path: this.gitPath,
-        error: err.message || 'Git bilgisayarda bulunamadı.',
+        error: err.message || 'Git bilgisayarınızda bulunamadı.',
       }
     }
   }
 
   /**
-   * Check if a directory has a .git folder
+   * Check if a directory is a git repository.
+   * Worktree ve submodule'lerde `.git` bir DOSYADIR, bu yüzden sadece varlığı kontrol ediyoruz.
    */
   public isGitRepo(projectPath: string): boolean {
     try {
-      const gitDir = path.join(projectPath, '.git')
-      return fs.existsSync(gitDir) && fs.statSync(gitDir).isDirectory()
+      if (!projectPath || !fs.existsSync(projectPath)) return false
+      const gitPath = path.join(projectPath, '.git')
+      const stat = fs.statSync(gitPath)
+      // .git klasör (normal repo) veya dosya (worktree/submodule) olabilir
+      return stat.isDirectory() || stat.isFile()
     } catch {
       return false
     }
   }
 
   /**
-   * Get porcelain changes in the working directory
+   * Get porcelain changes in the working directory.
+   *
+   * -z (NUL ayrılmış) kullanılır: Türkçe karakterli ve boşluklu dosya yolları bozulmaz.
+   * --untracked-files=all KULLANILIR: takip edilmeyen bir klasörün İÇİNDEKİ .env
+   * dosyalarını da görebilmek için. (--untracked-files=normal kullanılsaydı
+   * "backend/" olarak tek satırda listelenir ve içindeki .env gözden kaçardı -
+   * bu, uygulamanın en kritik güvenlik özelliğini delerdi.)
    */
   public async getStatus(projectPath: string): Promise<ChangedFile[]> {
     try {
-      const { stdout } = await this.exec(['status', '--porcelain=v1', '-uall'], projectPath)
+      const { stdout } = await this.exec(
+        ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        projectPath
+      )
       if (!stdout) return []
 
-      const lines = stdout.split('\n').filter(Boolean)
+      const raw = stdout.split('\0').filter((s) => s.length > 0)
       const files: ChangedFile[] = []
 
-      for (const line of lines) {
-        if (line.length < 3) continue
-        const code = line.substring(0, 2)
-        let filePath = line.substring(3).trim()
+      for (let i = 0; i < raw.length; i++) {
+        const entry = raw[i]
+        if (entry.length < 3) continue
 
-        // Handle renamed files "old -> new"
-        if (filePath.includes(' -> ')) {
-          filePath = filePath.split(' -> ')[1]
+        const code = entry.substring(0, 2)
+        let filePath = entry.substring(3)
+
+        // Yeniden adlandırmalarda -z formatı: "R  <yeni>\0<eski>"
+        if (code[0] === 'R' || code[1] === 'R' || code[0] === 'C' || code[1] === 'C') {
+          const oldPath = raw[i + 1]
+          if (oldPath !== undefined) i++
+          filePath = filePath
+          void oldPath
         }
-        // Remove surrounding quotes if git printed them
+
+        // Son çare: tırnak içinde kalan yol (nadir)
         if (filePath.startsWith('"') && filePath.endsWith('"')) {
           filePath = filePath.slice(1, -1)
         }
 
-        let status: ChangedFile['status'] = 'M'
-        const staged = code[0] !== ' ' && code[0] !== '?'
+        // Birleşik (unmerged) durumlar önceliklidir: AA/DD/UU/AU/UA/UD/DU
+        const unmerged =
+          code === 'DD' || code === 'AU' || code === 'UD' || code === 'UA' || code === 'DU' || code === 'AA' || code === 'UU'
 
+        let status: ChangedFile['status']
         if (code === '??') {
           status = '??'
+        } else if (unmerged) {
+          status = 'U'
         } else if (code.includes('A')) {
           status = 'A'
         } else if (code.includes('D')) {
@@ -148,63 +387,145 @@ export class GitService {
           status = 'R'
         } else if (code.includes('C')) {
           status = 'C'
-        } else if (code.includes('U')) {
-          status = 'U'
         } else {
           status = 'M'
         }
 
-        const isSensitive = this.isSensitivePath(filePath)
+        const staged = code[0] !== ' ' && code[0] !== '?'
 
         files.push({
           path: filePath,
           status,
           staged,
-          isSensitive,
+          isSensitive: this.isSensitivePath(filePath),
         })
       }
 
       return files
     } catch (err: any) {
-      console.error(`Error getting status for ${projectPath}:`, err)
+      console.error(`getStatus hatası (${projectPath}):`, err?.message || err)
       return []
     }
   }
 
   /**
-   * Current active branch
+   * Current active branch. Detached HEAD veya commit yoksa null döner.
    */
   public async getBranch(projectPath: string): Promise<string | null> {
     try {
       const { stdout } = await this.exec(['branch', '--show-current'], projectPath)
-      return stdout || 'main'
+      const branch = stdout.trim()
+      return branch.length > 0 ? branch : null
     } catch {
       return null
     }
   }
 
   /**
-   * Check ahead and behind counts relative to upstream tracking branch
+   * Uzak referansları tazeler (git fetch).
+   *
+   * "behind" sayısı yerel `origin/<branch>` referansına göre hesaplanır.
+   * Bu referans fetch edilmeden güncel değildir; bu yüzden tarama sırasında
+   * en iyi ihtimalle çağrılır. Hata durumunda sessizce yutulur (çevrimdışı
+   * çalışma veya özel SSH remote'ları için).
    */
-  public async getAheadBehind(projectPath: string): Promise<{ ahead: number; behind: number }> {
+  public async fetchRemote(
+    projectPath: string,
+    remote: string = 'origin',
+    authToken?: string,
+    username?: string | null
+  ): Promise<boolean> {
     try {
-      // Check if upstream branch is configured
-      const { stdout } = await this.exec(['rev-list', '--left-right', '--count', 'HEAD...@{u}'], projectPath)
+      const authArgs = this.buildAuthArgs(authToken, username)
+      await this.exec(
+        [...authArgs, 'fetch', '--quiet', remote, '+refs/heads/*:refs/remotes/origin/*'],
+        projectPath
+      )
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Ahead / behind sayıları.
+   * Upstream yoksa (hiç push edilmemiş ya da remote değişmiş) origin/<branch> ve
+   * `--not --remotes` ile düşen commitler hesaplanır. Aksi halde "pushlanmamış
+   * commit var ama aheadCount = 0" hatası oluşurdu.
+   */
+  public async getAheadBehind(
+    projectPath: string,
+    branchName?: string | null
+  ): Promise<AheadBehindResult> {
+    const branch = branchName || (await this.getBranch(projectPath))
+    if (!branch) return { ahead: 0, behind: 0, hasUpstream: false }
+
+    // 1) Upstream varsa en doğru yöntem
+    try {
+      const { stdout } = await this.exec(['rev-list', '--left-right', '--count', `HEAD...@{u}`], projectPath)
       const parts = stdout.trim().split(/\s+/)
       if (parts.length >= 2) {
         return {
           ahead: parseInt(parts[0], 10) || 0,
           behind: parseInt(parts[1], 10) || 0,
+          hasUpstream: true,
         }
       }
     } catch {
-      // No upstream tracking branch set
+      // upstream yok -> aşağıdaki fallback'lere düş
     }
-    return { ahead: 0, behind: 0 }
+
+    // 2) Upstream yoksa: remote branch var mı?
+    try {
+      const { stdout } = await this.exec(
+        ['rev-list', '--left-right', '--count', `HEAD...origin/${branch}`],
+        projectPath
+      )
+      const parts = stdout.trim().split(/\s+/)
+      if (parts.length >= 2) {
+        return {
+          ahead: parseInt(parts[0], 10) || 0,
+          behind: parseInt(parts[1], 10) || 0,
+          hasUpstream: false,
+        }
+      }
+    } catch {
+      // origin/<branch> yok
+    }
+
+    // 3) Hiçbir remote branch yok: tüm commitler push edilmemiş sayılır
+    try {
+      const hasCommits = await this.hasAnyCommits(projectPath)
+      if (!hasCommits) return { ahead: 0, behind: 0, hasUpstream: false }
+      const { stdout } = await this.exec(['rev-list', '--count', 'HEAD', '--not', '--remotes'], projectPath)
+      return { ahead: parseInt(stdout.trim(), 10) || 0, behind: 0, hasUpstream: false }
+    } catch {
+      return { ahead: 0, behind: 0, hasUpstream: false }
+    }
   }
 
   /**
-   * Get remote URL and parsed GitHub owner & repository
+   * Sanitize a repository name to follow GitHub's rules:
+   * Only alphanumeric, hyphens, underscores, and dots. Max 100 chars.
+   */
+  public sanitizeRepoName(name: string): string {
+    if (!name) return 'project'
+    const decoded = safeDecode(String(name)).trim()
+    const cleaned = decoded
+      .replace(/\s+/g, '-')
+      .replace(/[^a-zA-Z0-9._-]/g, '')
+      .replace(/-{2,}/g, '-')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^[._-]+|[._-]+$/g, '')
+      .replace(/\.git$/i, '')
+      .slice(0, 100)
+      .replace(/[._-]+$/g, '')
+    return cleaned || 'project'
+  }
+
+  /**
+   * Get remote URL and parsed GitHub owner & repository.
+   * TARAAMA sırasında remote URL'si DEĞİŞTİRİLMEZ (veri kaybı riski).
    */
   public async getRemoteInfo(projectPath: string): Promise<{
     remoteUrl: string | null
@@ -232,36 +553,39 @@ export class GitService {
   }
 
   /**
-   * Parse GitHub URL into owner and repo
+   * Parse GitHub URL into owner and repo (SSH + HTTPS, tolerates bad characters)
    */
   public parseGitHubUrl(url: string): { owner: string; repo: string } | null {
     if (!url) return null
-    // Matches https://github.com/owner/repo.git or git@github.com:owner/repo.git
-    const cleanUrl = url.replace(/\.git$/i, '')
-    const match = cleanUrl.match(/github\.com[:/]([^/]+)\/([^/]+)$/i)
+    const raw = String(url).trim().replace(/\.git$/i, '')
+    const cleaned = safeDecode(raw)
+    const match = cleaned.match(/github\.com[:/]([^/]+)\/([^/]+)$/i)
     if (match) {
+      const owner = match[1].trim()
+      if (!owner) return null
       return {
-        owner: match[1],
-        repo: match[2],
+        owner,
+        repo: this.sanitizeRepoName(match[2]),
       }
     }
     return null
   }
 
   /**
-   * Get last commit info
+   * Get last commit info (delimiter-safe)
    */
   public async getLastCommit(projectPath: string): Promise<LastCommit | null> {
     try {
-      const { stdout } = await this.exec(['log', '-1', '--format=%h|%s|%an|%cr|%cd'], projectPath)
+      const { stdout } = await this.exec(['log', '-1', `--format=%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%cI`], projectPath)
       if (!stdout) return null
-      const [hash, message, author, relativeTime, date] = stdout.split('|')
+      const parts = stdout.split(SEP)
+      if (parts.length < 5) return null
       return {
-        hash: hash || '',
-        message: message || '',
-        author: author || '',
-        relativeTime: relativeTime || '',
-        date: date || '',
+        hash: parts[0].trim(),
+        message: parts[1],
+        author: parts[2].trim(),
+        relativeTime: parts[3].trim(),
+        date: parts[4].trim(),
       }
     } catch {
       return null
@@ -269,21 +593,250 @@ export class GitService {
   }
 
   /**
+   * GitHub 100 MB'dan büyük dosyaları kabul etmez.
+   * Henüz commit edilmemiş veya unpushed commit'lerde 100 MB üzeri dosya olup olmadığını kontrol eder.
+   */
+  public async checkOversizedFiles(
+    projectPath: string,
+    knownChanges?: ChangedFile[]
+  ): Promise<OversizedFile[]> {
+    const oversized: Map<string, number> = new Map()
+
+    // 1) Çalışma alanındaki değiştirilmiş/takip edilmeyen dosyaları kontrol et
+    const changes = knownChanges ?? (await this.getStatus(projectPath))
+    for (const change of changes) {
+      if (change.status === 'D') continue
+      const fullPath = path.join(projectPath, change.path)
+      try {
+        if (fs.existsSync(fullPath)) {
+          const stat = fs.statSync(fullPath)
+          if (stat.isFile() && stat.size >= GITHUB_FILE_LIMIT_BYTES) {
+            oversized.set(change.path, stat.size)
+          }
+        }
+      } catch {
+        // erişilemeyen dosyalar
+      }
+    }
+
+    // 2) Eğer depoda unpushed commit varsa, bu commit'lerdeki 100MB+ nesneleri kontrol et
+    if (this.isGitRepo(projectPath)) {
+      try {
+        const hasCommits = await this.hasAnyCommits(projectPath)
+        if (hasCommits) {
+          const { stdout } = await this.exec(
+            ['rev-list', '--objects', 'HEAD', '--not', '--remotes'],
+            projectPath,
+            undefined,
+            undefined,
+            { timeoutMs: 5000 }
+          )
+          if (stdout.trim()) {
+            const objectLines = stdout.trim().split(/\r?\n/).filter(Boolean)
+            const oidsWithPaths = objectLines
+              .map((line) => {
+                const parts = line.split(/\s+/)
+                return { oid: parts[0], path: parts.slice(1).join(' ') }
+              })
+              .filter((x) => x.path)
+
+            if (oidsWithPaths.length > 0) {
+              const oids = oidsWithPaths.map((x) => x.oid).join('\n') + '\n'
+              const { stdout: batchOut } = await this.exec(
+                ['cat-file', '--batch-check=%(objecttype) %(objectsize) %(objectname)'],
+                projectPath,
+                undefined,
+                undefined,
+                { input: oids, timeoutMs: 5000 }
+              )
+              const batchLines = batchOut.trim().split(/\r?\n/)
+              for (let i = 0; i < batchLines.length; i++) {
+                const parts = batchLines[i].split(/\s+/)
+                if (parts[0] === 'blob') {
+                  const size = parseInt(parts[1], 10) || 0
+                  if (size >= GITHUB_FILE_LIMIT_BYTES) {
+                    const filePath = oidsWithPaths[i]?.path || parts[2]
+                    oversized.set(filePath, size)
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // yok sayılabilir
+      }
+    }
+
+    return Array.from(oversized.entries()).map(([filePath, size]) => ({ path: filePath, size }))
+  }
+
+  /**
+   * 100 MB üzeri dosyaları ve standart derleme/paket klasörlerini (node_modules, release, dist vb.)
+   * .gitignore'a ekler ve yerel Git index'inden güvenle çıkarır (diskten silmez).
+   */
+  public async cleanOversizedFilesFromGit(projectPath: string): Promise<{ success: boolean; message: string }> {
+    if (!this.isGitRepo(projectPath)) {
+      throw new Error('Proje klasörü bir Git deposu değil.')
+    }
+
+    // 1) .gitignore dosyasına kuralları ekle
+    const gitignorePath = path.join(projectPath, '.gitignore')
+    const rulesToAdd = [
+      '# Dependencies & outputs (auto-added to prevent 100MB+ push rejects)',
+      'node_modules/',
+      'release/',
+      'dist/',
+      'dist-electron/',
+      'build/',
+      'out/',
+      '*.exe',
+      '*.zip',
+      '*.tar.gz',
+    ]
+
+    let existingContent = ''
+    try {
+      if (fs.existsSync(gitignorePath)) {
+        existingContent = fs.readFileSync(gitignorePath, 'utf8')
+      }
+    } catch {
+      // ignore
+    }
+
+    const lines = existingContent.split(/\r?\n/)
+    const missingRules = rulesToAdd.filter((rule) => !lines.some((l) => l.trim() === rule.trim()))
+    if (missingRules.length > 0) {
+      const newContent = (existingContent ? existingContent.trimEnd() + '\n\n' : '') + missingRules.join('\n') + '\n'
+      fs.writeFileSync(gitignorePath, newContent, 'utf8')
+    }
+
+    // 2) Git cache'inden kaldır (diskten silinmez!)
+    try {
+      await this.exec(
+        ['rm', '-r', '--cached', '--ignore-unmatch', 'node_modules', 'release', 'dist', 'dist-electron'],
+        projectPath
+      )
+    } catch {
+      // ignore
+    }
+
+    // 3) Tespit edilen özel büyük dosyaları da cached'den kaldır
+    const oversized = await this.checkOversizedFiles(projectPath)
+    for (const file of oversized) {
+      try {
+        await this.exec(['rm', '--cached', '--ignore-unmatch', file.path], projectPath)
+      } catch {
+        // ignore
+      }
+    }
+
+    // 4) .gitignore'u stage et ve commit oluştur
+    try {
+      await this.exec(['add', '.gitignore'], projectPath)
+      const hasCommits = await this.hasAnyCommits(projectPath)
+      if (hasCommits) {
+        const branch = (await this.getBranch(projectPath)) || 'main'
+        const upstreamInfo = await this.getAheadBehind(projectPath, branch)
+        if (!upstreamInfo.hasUpstream || upstreamInfo.behind === 0) {
+          // Henüz remote'a gönderilmemiş unpushed geçmişte büyük nesneler kalmasın diye orphan dalda temizle
+          await this.exec(['checkout', '--orphan', 'clean_temp_main'], projectPath)
+          await this.exec(['add', '.'], projectPath)
+          await this.exec(['commit', '-m', 'Initial commit (cleaned large files)'], projectPath)
+          await this.exec(['branch', '-D', branch], projectPath).catch(() => {})
+          await this.exec(['branch', '-m', branch], projectPath)
+          await this.exec(['gc', '--prune=now'], projectPath).catch(() => {})
+        } else {
+          await this.exec(['commit', '-m', 'chore: untrack oversized files and update .gitignore'], projectPath)
+        }
+      }
+    } catch (e: any) {
+      console.warn('Commit hatası:', e?.message)
+    }
+
+    return {
+      success: true,
+      message: 'Büyük dosyalar Git indeksinden temizlendi ve .gitignore güncellendi.',
+    }
+  }
+
+  /**
+   * Bilgisayarda halihazırda yapılandırılmış GitHub token'ını bulur.
+   * Öncelik:
+   * 1) `gh auth token` (GitHub CLI)
+   * 2) `git credential fill` (Git Credential Manager)
+   */
+  public async getSystemGitHubToken(): Promise<string | null> {
+    // 1) GitHub CLI (gh auth token)
+    try {
+      const ghResult = await new Promise<string>((resolve, reject) => {
+        execFile('gh', ['auth', 'token'], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+          if (err || !stdout?.trim()) reject(err)
+          else resolve(stdout.trim())
+        })
+      })
+      if (ghResult && ghResult.length > 10) return ghResult
+    } catch {
+      // gh kurulu değil veya oturum açılmamış
+    }
+
+    // 2) Git Credential Manager (git credential fill)
+    try {
+      const { stdout } = await this.exec(
+        ['credential', 'fill'],
+        undefined,
+        undefined,
+        undefined,
+        {
+          input: 'protocol=https\nhost=github.com\n\n',
+          timeoutMs: 5000,
+          interactive: false,
+        }
+      )
+      const match = stdout.match(/password=([^\r\n]+)/)
+      if (match && match[1]?.trim() && match[1].trim().length > 10) {
+        return match[1].trim()
+      }
+    } catch {
+      // credential bulunamadı
+    }
+
+    return null
+  }
+
+  /**
    * Check if a path looks sensitive (.env, credentials, secrets, etc.)
    */
   public isSensitivePath(filePath: string): boolean {
-    const baseName = path.basename(filePath).toLowerCase()
-    if (baseName.startsWith('.env')) return true
+    const normalized = String(filePath).replace(/\\/g, '/')
+    const baseName = path.posix.basename(normalized).toLowerCase()
+
+    if (baseName === '.env' || baseName.startsWith('.env.')) return true
     if (baseName.includes('credential') || baseName.includes('secret')) return true
-    if (baseName.endsWith('.pem') || baseName.endsWith('.key') || baseName === 'id_rsa' || baseName === 'id_ed25519') return true
+    if (/\.(pem|key|p12|pfx|keystore)$/.test(baseName)) return true
+    if (baseName === 'id_rsa' || baseName === 'id_ed25519' || baseName === 'id_ecdsa') return true
+    if (baseName === '.npmrc' || baseName === '.pypirc' || baseName === '.netrc') return true
     return false
   }
 
   /**
-   * Scan folder for untracked sensitive files that are NOT in .gitignore
+   * Scan folder for sensitive files that are NOT ignored by git.
+   * - Takip edilmeyen tüm dosyalar (derinlik dahil) status çıktısından alınır
+   * - Kök dizindeki klasik aday dosyalar da kontrol edilir
    */
-  public async scanSensitiveFiles(projectPath: string): Promise<string[]> {
-    const sensitiveFileCandidates = [
+  public async scanSensitiveFiles(projectPath: string, knownChanges?: ChangedFile[]): Promise<string[]> {
+    const found = new Set<string>()
+
+    // 1) Değişiklik listesinden tüm hassas dosyaları topla (alt klasörler dahil)
+    const changes = knownChanges ?? (await this.getStatus(projectPath))
+    for (const change of changes) {
+      if (change.isSensitive) {
+        found.add(change.path)
+      }
+    }
+
+    // 2) Kök dizindeki klasik aday dosyalar (henüz status'ta yoksa da kontrol et)
+    const candidates = [
       '.env',
       '.env.local',
       '.env.production',
@@ -292,31 +845,65 @@ export class GitService {
       'credentials.json',
       'secrets.json',
       'client_secret.json',
+      '.npmrc',
+      'id_rsa',
     ]
 
-    const found: string[] = []
-    for (const file of sensitiveFileCandidates) {
-      const fullPath = path.join(projectPath, file)
-      if (fs.existsSync(fullPath)) {
-        // Check if git ignores it
+    const present = candidates.filter((f) => fs.existsSync(path.join(projectPath, f)))
+    if (present.length > 0) {
+      if (!this.isGitRepo(projectPath)) {
+        present.forEach((f) => found.add(f))
+      } else {
+        // Tek seferde toplu kontrol (checkout yerine --stdin: çok daha hızlı)
         try {
-          await this.exec(['check-ignore', file], projectPath)
-          // Exited with 0: ignored by git, so safe!
+          const { execFile: run } = require('child_process')
+          const result: string[] = await new Promise((resolve) => {
+            const child = run(
+              this.gitPath,
+              ['check-ignore', '--stdin'],
+              {
+                cwd: projectPath,
+                encoding: 'utf8',
+                windowsHide: true,
+                env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+              },
+              (err: any, stdout: string) => {
+                if (err) {
+                  // Hata kodu 1 => hiçbiri ignore edilmiyor
+                  resolve([])
+                } else {
+                  resolve(
+                    stdout
+                      .split('\n')
+                      .map((l) => l.trim())
+                      .filter(Boolean)
+                  )
+                }
+              }
+            )
+            child.stdin?.end(present.join('\n') + '\n')
+          })
+          present.forEach((f) => {
+            if (!result.includes(f)) found.add(f)
+          })
         } catch {
-          // Non-zero exit code: NOT ignored by git! Sensitive warning!
-          found.push(file)
+          present.forEach((f) => found.add(f))
         }
       }
     }
 
-    return found
+    return Array.from(found).sort()
   }
 
   /**
    * Check if .gitignore exists
    */
   public hasGitIgnore(projectPath: string): boolean {
-    return fs.existsSync(path.join(projectPath, '.gitignore'))
+    try {
+      return fs.existsSync(path.join(projectPath, '.gitignore'))
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -325,14 +912,18 @@ export class GitService {
   public detectTechStack(projectPath: string): TechStack {
     try {
       const files = fs.readdirSync(projectPath)
-      if (files.includes('package.json')) return 'Node.js'
-      if (files.includes('requirements.txt') || files.includes('pyproject.toml') || files.includes('Pipfile')) return 'Python'
-      if (files.some(f => f.endsWith('.csproj') || f.endsWith('.sln'))) return '.NET'
-      if (files.includes('Cargo.toml')) return 'Rust'
-      if (files.includes('go.mod')) return 'Go'
-      if (files.includes('pom.xml') || files.includes('build.gradle')) return 'Java'
-      if (files.includes('composer.json')) return 'PHP'
-      if (files.includes('index.html')) return 'Web'
+      const has = (name: string) => files.includes(name)
+      if (has('package.json') || has('pnpm-workspace.yaml')) return 'Node.js'
+      if (has('requirements.txt') || has('pyproject.toml') || has('Pipfile') || has('setup.py')) return 'Python'
+      if (files.some((f) => f.endsWith('.csproj') || f.endsWith('.sln') || f.endsWith('.fsproj'))) return '.NET'
+      if (has('Cargo.toml')) return 'Rust'
+      if (has('go.mod')) return 'Go'
+      if (has('pom.xml') || has('build.gradle') || has('build.gradle.kts')) return 'Java'
+      if (has('composer.json')) return 'PHP'
+      if (has('Gemfile')) return 'Ruby'
+      if (has('pubspec.yaml')) return 'Flutter'
+      if (has('pubspec.lock') || has('.dart_tool')) return 'Dart'
+      if (has('index.html') || has('vite.config.ts') || has('vite.config.js')) return 'Web'
     } catch {
       // ignore
     }
@@ -346,18 +937,18 @@ export class GitService {
     const commonSecurity = `
 # Environment variables & secrets (CRITICAL)
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
 .env.*
+!.env.example
+!.env.sample
 *.local
 credentials.json
 secrets.json
 client_secret*.json
 *.pem
 *.key
+*.pfx
 id_rsa*
+.npmrc
 
 # Logs & temporary files
 *.log
@@ -378,6 +969,8 @@ node_modules/
 
 # Build & outputs
 dist/
+dist-electron/
+release/
 build/
 out/
 .next/
@@ -405,6 +998,7 @@ build/
 dist/
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
 ${commonSecurity}`
 
       case '.NET':
@@ -420,7 +1014,6 @@ ${commonSecurity}`
       case 'Rust':
         return `# Cargo build artifacts
 /target/
-Cargo.lock
 ${commonSecurity}`
 
       case 'Go':
@@ -433,11 +1026,56 @@ ${commonSecurity}`
 bin/
 ${commonSecurity}`
 
+      case 'Java':
+        return `# Build outputs
+target/
+build/
+out/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+.gradle/
+${commonSecurity}`
+
+      case 'PHP':
+        return `# Dependencies & framework
+/vendor/
+node_modules/
+composer.phar
+
+# Laravel / Symfony
+/storage/
+/public/build/
+.env
+.phpunit.result.cache
+${commonSecurity}`
+
+      case 'Web':
+        return `# Dependencies
+node_modules/
+bower_components/
+
+# Build outputs
+dist/
+build/
+.cache/
+*.map
+
+# Editor
+.vscode/
+.idea/
+${commonSecurity}`
+
       default:
         return `# Common build & temp files
 dist/
+dist-electron/
+release/
 build/
 node_modules/
+target/
+__pycache__/
+*.class
 .vscode/
 .idea/
 ${commonSecurity}`
@@ -445,116 +1083,374 @@ ${commonSecurity}`
   }
 
   /**
-   * Create or write .gitignore file
+   * Create .gitignore.
+   * Var olan .gitignore ASLA üzerine yazılmaz; mevcut içerik korunur.
    */
-  public writeGitIgnore(projectPath: string, content: string): void {
+  public writeGitIgnore(projectPath: string, content: string, force = false): boolean {
     const gitIgnorePath = path.join(projectPath, '.gitignore')
+
+    if (fs.existsSync(gitIgnorePath) && !force) {
+      const existing = fs.readFileSync(gitIgnorePath, 'utf8')
+      // Sadece eksik olan güvenlik kurallarını ekle, kullanıcı içeriğine dokunma
+      const additions = this.getMissingSecurityRules(existing)
+      if (additions.length > 0) {
+        const base = existing.endsWith('\n') || existing.length === 0 ? existing : `${existing}\n`
+        fs.writeFileSync(gitIgnorePath, `${base}\n# GitHub Push Manager - güvenlik kuralları\n${additions.join('\n')}\n`, 'utf8')
+      }
+      return false
+    }
+
     fs.writeFileSync(gitIgnorePath, content.trim() + '\n', 'utf8')
+    return true
+  }
+
+  /**
+   * .gitignore içinde eksik olan hassas dosya kurallarını döndürür
+   */
+  private getMissingSecurityRules(existing: string): string[] {
+    const required = ['.env', '.env.*', 'credentials.json', 'secrets.json']
+    return required.filter((rule) => !existing.split(/\r?\n/).some((line) => line.trim() === rule))
   }
 
   /**
    * Append .env rules to existing .gitignore safely
    */
-  public addEnvToGitIgnore(projectPath: string): void {
+  public addEnvToGitIgnore(projectPath: string): boolean {
     const gitIgnorePath = path.join(projectPath, '.gitignore')
     const envRule = `\n# Secrets & Environment\n.env\n.env.*\ncredentials.json\nsecrets.json\n`
+
     if (fs.existsSync(gitIgnorePath)) {
       const existing = fs.readFileSync(gitIgnorePath, 'utf8')
-      if (!existing.includes('.env')) {
-        fs.writeFileSync(gitIgnorePath, existing + envRule, 'utf8')
+      const lines = existing.split(/\r?\n/).map((l) => l.trim())
+      if (lines.includes('.env') && lines.includes('credentials.json')) {
+        return false
       }
+      const base = existing.endsWith('\n') || existing.length === 0 ? existing : `${existing}\n`
+      fs.writeFileSync(gitIgnorePath, base + envRule, 'utf8')
     } else {
       fs.writeFileSync(gitIgnorePath, envRule.trim() + '\n', 'utf8')
     }
+    return true
   }
 
   /**
-   * Initialize git in folder
+   * Initialize git in folder.
+   * Var olan commit'li bir branch asla yeniden adlandırılmaz.
    */
   public async initRepo(projectPath: string): Promise<void> {
-    await this.exec(['init'], projectPath)
     try {
-      await this.exec(['branch', '-M', 'main'], projectPath)
+      await this.exec(['init', '-b', 'main'], projectPath)
     } catch {
-      // older git fallback
+      // Git < 2.28: -b desteklenmiyor
+      await this.exec(['init'], projectPath)
     }
   }
 
   /**
-   * Stage all and commit with safe message
+   * Ensure the current branch is named `main` - ONLY when the repo has no commits
+   * (yoksa kullanıcının `develop`/`master` dalı sessizce yeniden adlandırılıyordu)
    */
-  public async addAndCommit(projectPath: string, message: string): Promise<string> {
+  public async ensureMainBranch(projectPath: string): Promise<void> {
+    try {
+      const hasCommits = await this.hasAnyCommits(projectPath)
+      if (hasCommits) return
+
+      const current = await this.getBranch(projectPath)
+      if (!current || current === 'main') return
+      await this.exec(['branch', '-M', 'main'], projectPath)
+    } catch {
+      // yok sayılabilir
+    }
+  }
+
+  /**
+   * Check if repository has at least one commit
+   */
+  public async hasAnyCommits(projectPath: string): Promise<boolean> {
+    try {
+      await this.exec(['rev-parse', '--verify', 'HEAD'], projectPath)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Ensure user.name and user.email are available for git commit.
+   * Returns git -c arguments if global/local config is missing.
+   */
+  public async ensureAuthorConfig(
+    projectPath: string,
+    author?: { name?: string; email?: string }
+  ): Promise<string[]> {
+    const readConfig = async (key: string): Promise<string> => {
+      try {
+        const { stdout } = await this.exec(['config', '--get', key], projectPath)
+        return stdout.trim()
+      } catch {
+        return ''
+      }
+    }
+
+    const [name, email] = await Promise.all([readConfig('user.name'), readConfig('user.email')])
+    if (name && email) return []
+
+    const authorName = author?.name?.trim() || 'GitHub Push Manager'
+    const authorEmail = author?.email?.trim() || 'push-manager@users.noreply.github.com'
+    return ['-c', `user.name=${authorName}`, '-c', `user.email=${authorEmail}`]
+  }
+
+  /**
+   * Stage all and commit with safe message and author fallback
+   */
+  public async addAndCommit(
+    projectPath: string,
+    message: string,
+    author?: { name?: string; email?: string }
+  ): Promise<string> {
     await this.exec(['add', '.'], projectPath)
+    const authorArgs = await this.ensureAuthorConfig(projectPath, author)
     const trimmedMessage = message.trim() || 'Update project'
-    const { stdout } = await this.exec(['commit', '-m', trimmedMessage], projectPath)
+    const { stdout } = await this.exec([...authorArgs, 'commit', '-m', trimmedMessage], projectPath)
     return stdout
   }
 
   /**
-   * Add remote origin
+   * Add remote origin (idempotent)
    */
   public async addRemote(projectPath: string, name: string = 'origin', url: string): Promise<void> {
+    const cleanUrl = url.trim()
+    if (!cleanUrl) throw new Error('Remote URL boş olamaz.')
     try {
-      await this.exec(['remote', 'add', name, url], projectPath)
+      await this.exec(['remote', 'add', name, cleanUrl], projectPath)
     } catch {
-      // If remote already exists, update it
-      await this.exec(['remote', 'set-url', name, url], projectPath)
+      await this.exec(['remote', 'set-url', name, cleanUrl], projectPath)
     }
   }
 
   /**
-   * Push to remote with upstream tracking
+   * Build transient authenticated git arguments.
+   * Token NE argv'a NE de .git/config'e yazılır; sadece Authorization header'ı üzerinden
+   * git'e geçici olarak verilir (GIT_CONFIG_* ortam değişkenleri ile).
    */
-  public async push(projectPath: string, remote: string = 'origin', branch: string = 'main', authToken?: string): Promise<string> {
-    // If auth token is provided and remote URL is HTTPS GitHub URL, we can inject token for git push without exposing in shell command line
-    const extraEnv: Record<string, string> = {}
-    if (authToken) {
-      // Configure git to use basic auth or token via askpass / env
-      extraEnv['GIT_ASKPASS'] = 'echo'
-      extraEnv['GITHUB_TOKEN'] = authToken
+  public buildAuthArgs(authToken?: string, username?: string | null): string[] {
+    const token = authToken?.trim()
+    if (!token) return []
+
+    // GitHub: PAT/OAuth token için herhangi bir kullanıcı adı + token şifre olarak kabul edilir.
+    const user = username?.trim() || 'x-access-token'
+    const basic = Buffer.from(`${user}:${token}`, 'utf8').toString('base64')
+
+    // Git 2.31+ ortam tabanlı config; token komut satırında görünmez.
+    return [
+      '-c',
+      'credential.helper=',
+      '-c',
+      `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`,
+    ]
+  }
+
+  /**
+   * Push to remote with upstream tracking.
+   * - Uzak depo yoksa anlaşılır Türkçe hata verir
+   * - Fast-forward reddedilirse güvenli rebase + tekrar deneme
+   */
+  public async push(
+    projectPath: string,
+    remote: string = 'origin',
+    branch: string = 'main',
+    authToken?: string,
+    username?: string | null,
+    onProgress?: (message: string, percent?: number) => void
+  ): Promise<string> {
+    // 1) Remote var mı?
+    const remotes = await this.exec(['remote'], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteNames = remotes.stdout.split(/\r?\n/).map((r) => r.trim()).filter(Boolean)
+    if (!remoteNames.includes(remote)) {
+      throw new Error(
+        `Bu projede "${remote}" remote'u tanımlı değil. Önce projeyi bir GitHub deposuna bağlayın.`
+      )
+    }
+
+    // 2) Hedef branch belirle (detached HEAD veya commit yoksa HEAD kullanılır)
+    let targetBranch = branch
+    const currentBranch = await this.getBranch(projectPath)
+    const hasCommits = await this.hasAnyCommits(projectPath)
+
+    if (!hasCommits) {
+      throw new Error('Depoda henüz hiç commit yok. Önce dosyaları commit edin.')
+    }
+    if (!currentBranch) {
+      // Detached HEAD: hedef branch yok, HEAD'i açık refspec ile gönder
+      targetBranch = branch || 'main'
+    } else {
+      targetBranch = currentBranch
+    }
+
+    const authArgs = this.buildAuthArgs(authToken, username)
+    const refspec = `${targetBranch}:refs/heads/${targetBranch}`
+
+    const doPush = async (args: string[], setUpstream: boolean) => {
+      const pushArgs = [...authArgs, 'push']
+      if (setUpstream) pushArgs.push('-u')
+      pushArgs.push(remote, ...args)
+      const { stdout } = await this.exec(pushArgs, projectPath, undefined, undefined, {
+        timeoutMs: NETWORK_TIMEOUT_MS,
+        onStderr: (line) => {
+          if (!onProgress) return
+          const writeMatch = line.match(/Writing objects:\s+(\d+)%/i)
+          if (writeMatch) {
+            const gitPct = parseInt(writeMatch[1], 10)
+            const scaledPct = Math.min(98, Math.max(82, Math.round(80 + gitPct * 0.18)))
+            onProgress(`GitHub'a veri yükleniyor (%${gitPct})...`, scaledPct)
+          } else if (line.includes('Compressing objects:')) {
+            onProgress('Nesneler sıkıştırılıyor...', 75)
+          } else if (line.includes('Counting objects:')) {
+            onProgress('Değişiklikler taranıyor...', 70)
+          } else if (line.includes('Resolving deltas:')) {
+            onProgress('GitHub değişiklikleri işliyor...', 96)
+          }
+        },
+      })
+      return stdout
     }
 
     try {
-      // First try standard push with upstream
-      const { stdout } = await this.exec(['push', '-u', remote, branch], projectPath, extraEnv)
-      return stdout
+      return await doPush([refspec], true)
     } catch (err: any) {
-      // If error is about upstream not existing or head matching
-      try {
-        const { stdout } = await this.exec(['push', remote, 'HEAD'], projectPath, extraEnv)
-        return stdout
-      } catch {
-        throw err
+      const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
+
+      // Detached HEAD: doğrudan HEAD'i hedef dala gönder
+      if (!currentBranch) {
+        return await doPush([`HEAD:refs/heads/${targetBranch}`], true)
       }
+
+      // Fast-forward reddi -> güvenli rebase + tekrar dene
+      const isNonFastForward =
+        raw.includes('non-fast-forward') ||
+        raw.includes('fetch first') ||
+        raw.includes('updates were rejected') ||
+        raw.includes('contains work that you do not have locally')
+
+      if (isNonFastForward) {
+        try {
+          await this.exec(
+            [...authArgs, 'pull', '--rebase', '--autostash', '--allow-unrelated-histories', remote, targetBranch],
+            projectPath
+          )
+          return await doPush([refspec], true)
+        } catch (pullErr: any) {
+          try {
+            await this.exec(['rebase', '--abort'], projectPath)
+          } catch {
+            // ignore
+          }
+          const pullRaw = `${pullErr.stderr || ''}\n${pullErr.message || ''}`.toLowerCase()
+          if (pullRaw.includes('could not resolve host') || pullRaw.includes('failed to connect')) {
+            throw pullErr
+          }
+          // Rebase çakışma yüzünden başarısız olduysa ORIJINAL push hatasını göster
+          const conflict = new Error(
+            `Yerel değişiklikler ile GitHub'daki değişiklikler çakışıyor. ` +
+              `Terminali açıp \`git pull --rebase\` komutunu çalıştırarak çakışmaları çözün.`
+          )
+          ;(conflict as any).stderr = err.stderr
+          ;(conflict as any).stdout = err.stdout
+          throw conflict
+        }
+      }
+
+      throw err
     }
   }
 
   /**
    * Translate raw git errors into helpful Turkish explanations
    */
-  public formatGitError(error: any): { title: string; message: string; suggestions: string[]; rawStderr: string } {
-    const raw = error.stderr || error.stdout || error.message || String(error)
+  public formatGitError(error: any): {
+    title: string
+    message: string
+    suggestions: string[]
+    rawStderr: string
+  } {
+    const raw = `${error?.stderr || ''}\n${error?.stdout || ''}\n${error?.message || String(error)}`.trim()
     const lower = raw.toLowerCase()
 
-    if (lower.includes('authentication failed') || lower.includes('fatal: could not read username') || lower.includes('permission to') || lower.includes('denied')) {
+    if (
+      lower.includes('large files detected') ||
+      lower.includes('exceeds github\'s file size limit') ||
+      lower.includes('gh001') ||
+      lower.includes('100 mb') ||
+      lower.includes('büyük dosya') ||
+      lower.includes('oversized')
+    ) {
       return {
-        title: 'GitHub Yetkilendirme Hatası',
-        message: 'GitHub hesabınıza erişim reddedildi veya yetkilendirme süresi doldu.',
+        title: 'GitHub Dosya Boyutu Sınırı Aşıldı (100 MB)',
+        message: error?.message || 'GitHub 100 MB\'dan büyük tekil dosyaları standart push ile kabul etmez ve işlemi durdurur.',
         suggestions: [
-          'Ayarlar bölümünden GitHub hesabınızı yeniden bağlayın veya geçerli bir Personal Access Token girin.',
-          'Repository üzerindeki yazma yetkinizi (push permission) kontrol edin.',
-          'GitHub Token yetkilerinde "repo" izinlerinin aktif olduğundan emin olun.',
+          '100 MB üzeri büyük dosyaları (örn. .exe derleme çıktıları, release klasörü, node_modules) .gitignore içine ekleyin.',
+          'Büyük dosyalar daha önce commit edildiyse "Büyük Dosyaları Temizle" butonuyla Git geçmişinden çıkarın.',
+          'Büyük dosyaları saklamak istiyorsanız Git LFS (Large File Storage) yapılandırabilirsiniz.',
         ],
         rawStderr: raw,
       }
     }
 
-    if (lower.includes('updates were rejected because the remote contains work') || lower.includes('fetch first') || lower.includes('non-fast-forward')) {
+    if (
+      lower.includes('authentication failed') ||
+      lower.includes('could not read username') ||
+      lower.includes('permission to') ||
+      lower.includes('terminal prompts disabled') ||
+      lower.includes('403 forbidden') ||
+      lower.includes('401 unauthorized')
+    ) {
+      return {
+        title: 'GitHub Yetkilendirme Hatası',
+        message: 'GitHub hesabınıza erişim reddedildi veya token geçersiz/süresi dolmuş.',
+        suggestions: [
+          'Ayarlar bölümünden GitHub hesabınızı yeniden bağlayın veya geçerli bir Personal Access Token girin.',
+          'Token yetkilerinde "repo" (klasik token) veya ilgili repository erişimi (fine-grained token) aktif olmalı.',
+          'Repository üzerindeki push (yazma) yetkinizi kontrol edin.',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (lower.includes('author identity unknown') || lower.includes('please tell me who you are')) {
+      return {
+        title: 'Git Yazar Kimliği Eksik',
+        message: 'Git kullanıcı adı veya e-posta adresi sisteminizde tanımlı değil.',
+        suggestions: [
+          'GitHub hesabınıza bağlandığınızda kimlik bilgileri otomatik olarak sağlanır.',
+          'Terminalden: `git config --global user.name "Adınız"` ve `git config --global user.email "mail@example.com"`',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (lower.includes('src refspec') || lower.includes('does not match any')) {
+      return {
+        title: 'Gönderilecek Dal veya Commit Bulunamadı',
+        message: 'Depoda push edilebilir bir commit bulunamadı.',
+        suggestions: [
+          'Proje dosyalarınızın tamamı .gitignore içinde filtrelenmiş olabilir.',
+          'Proje klasörünün boş olmadığından emin olun.',
+          'Dosyalarınız commit edildikten sonra push işlemini tekrar deneyin.',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (
+      lower.includes('updates were rejected') ||
+      lower.includes('fetch first') ||
+      lower.includes('non-fast-forward')
+    ) {
       return {
         title: 'Uzak Depoda Çakışma Var',
         message: 'GitHub üzerindeki repositoryde yerel projede bulunmayan yeni commitler mevcut.',
         suggestions: [
-          'Önce GitHub\'daki son değişiklikleri çekmeniz gerekebilir (`git pull`).',
+          'Önce GitHub\'daki son değişiklikleri çekmeniz gerekebilir (`git pull --rebase`).',
           'Uygulama veri kaybını önlemek için force-push yapmaz.',
           'Terminali açarak çakışmaları gözden geçirebilirsiniz.',
         ],
@@ -562,12 +1458,17 @@ ${commonSecurity}`
       }
     }
 
-    if (lower.includes('could not resolve host') || lower.includes('network is down') || lower.includes('failed to connect')) {
+    if (
+      lower.includes('could not resolve host') ||
+      lower.includes('network is down') ||
+      lower.includes('failed to connect') ||
+      lower.includes('unable to access')
+    ) {
       return {
         title: 'İnternet Bağlantısı Hatası',
         message: 'GitHub sunucularına erişilemiyor. İnternet bağlantınızı kontrol edin.',
         suggestions: [
-          'İnternet bağlantınızı kontrol edin.',
+          'İnternet bağlantınızı ve DNS ayarlarınızı kontrol edin.',
           'VPN veya güvenlik duvarı ayarlarınızı kontrol edin.',
           'GitHub Status (githubstatus.com) durumunu kontrol edin.',
         ],
@@ -575,24 +1476,70 @@ ${commonSecurity}`
       }
     }
 
-    if (lower.includes('repository not found')) {
+    if (lower.includes('repository not found') || lower.includes('remote repository not found')) {
       return {
         title: 'Repository Bulunamadı',
-        message: 'GitHub\'da belirtilen repository mevcut değil veya gizli (private) bir depoya erişim izniniz yok.',
+        message:
+          'GitHub\'da belirtilen repository mevcut değil veya gizli (private) bir depoya erişim izniniz yok.',
         suggestions: [
           'GitHub hesabınıza bağlı olduğunuzdan emin olun.',
-          'Repository henüz oluşturulmamışsa "GitHub\'da Oluştur" butonunu kullanın.',
+          'Repository henüz oluşturulmamışsa "GITHUB REPOSITORY OLUŞTUR" butonunu kullanın.',
           'Remote URL adresinin doğruluğunu kontrol edin.',
         ],
         rawStderr: raw,
       }
     }
 
+    if (lower.includes('dubious ownership')) {
+      return {
+        title: 'Güvenlik: Şüpheli Klasör Sahipliği',
+        message: 'Git bu klasörün güvenli sahiplikte olmadığını düşünüyor ve işlemi reddetti.',
+        suggestions: [
+          'Klasörün sahibi ile Windows kullanıcınızın aynı olduğundan emin olun.',
+          'Ayarlar bölümündeki Git yolunu kontrol edin.',
+          'Terminalde: `git config --global --add safe.directory "<klasör yolu>"`',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (lower.includes('index.lock') || lower.includes('unable to create')) {
+      return {
+        title: 'Git Kilit Dosyası Bulundu',
+        message: '`.git/index.lock` dosyası mevcut olduğu için Git işlemi yapamadı.',
+        suggestions: [
+          'Başka bir Git işlemi çalışıyor olabilir, kapatıp tekrar deneyin.',
+          'Terminalden: `rm .git/index.lock`',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (lower.includes('does not appear to be a git repository')) {
+      return {
+        title: 'Remote Bulunamadı',
+        message: 'Bu projede tanımlı bir GitHub remote\'u yok.',
+        suggestions: [
+          '"Bağla" butonu ile projeyi bir GitHub deposuna bağlayın.',
+          '"GITHUB REPOSITORY OLUŞTUR" ile yeni bir depo oluşturabilirsiniz.',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    const fallbackMessage =
+      typeof error?.message === 'string' &&
+      error.message.trim() &&
+      !error.message.startsWith('Command failed') &&
+      !error.message.startsWith('spawn')
+        ? error.message.trim()
+        : 'Git komutu çalıştırılırken beklenmeyen bir hata oluştu.'
+
     return {
       title: 'Git İşlemi Başarısız Oldu',
-      message: 'Git komutu çalıştırılırken beklenmeyen bir hata oluştu.',
+      message: fallbackMessage,
       suggestions: [
-        'Hata detaylarını inceleyin.',
+        'Teknik Git çıktısını inceleyin.',
         'Proje klasöründe açık bir Git kilit dosyası (.git/index.lock) olup olmadığını kontrol edin.',
         'Terminali bu klasörde açarak durumu kontrol edin.',
       ],
@@ -601,31 +1548,50 @@ ${commonSecurity}`
   }
 
   /**
-   * Get existing git tags in repository
+   * Get existing git tags in repository (highest version first)
    */
   public async getTags(projectPath: string): Promise<string[]> {
     try {
       const { stdout } = await this.exec(['tag', '-l', '--sort=-v:refname'], projectPath)
       if (!stdout) return []
-      return stdout.split('\n').map((t) => t.trim()).filter(Boolean)
+      return stdout
+        .split(/\r?\n/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 200)
     } catch {
       return []
     }
   }
 
   /**
-   * Get recent commit messages to help compose release notes
+   * Get recent commit messages to help compose release notes (delimiter-safe)
    */
-  public async getRecentCommits(projectPath: string, count: number = 10): Promise<{ hash: string; message: string }[]> {
+  public async getRecentCommits(
+    projectPath: string,
+    count: number = 10
+  ): Promise<{ hash: string; message: string }[]> {
+    const safeCount = Math.min(Math.max(Math.floor(Number(count) || 10), 1), 100)
     try {
-      const { stdout } = await this.exec(['log', `-${count}`, '--format=%h|%s'], projectPath)
+      const { stdout } = await this.exec(['log', `-${safeCount}`, `--format=%h${SEP}%s`], projectPath)
       if (!stdout) return []
-      return stdout.split('\n').filter(Boolean).map((line) => {
-        const [hash, message] = line.split('|')
-        return { hash: hash || '', message: message || '' }
-      })
+      return stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const [hash, ...rest] = line.split(SEP)
+          return { hash: hash || '', message: rest.join(SEP) || '' }
+        })
     } catch {
       return []
     }
+  }
+
+  /**
+   * Commit'li ama hiç push edilmemiş projelerde kullanıcıyı bilgilendirir.
+   */
+  public async isFullySynced(projectPath: string): Promise<boolean> {
+    const { ahead, behind } = await this.getAheadBehind(projectPath)
+    return ahead === 0 && behind === 0
   }
 }

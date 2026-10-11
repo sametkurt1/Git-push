@@ -5,6 +5,9 @@ node_modules/
 dist/
 dist-electron/
 
+# Electron Builder output
+release/
+
 # Environment and sensitive files
 .env
 .env.*
