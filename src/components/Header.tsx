@@ -1,5 +1,5 @@
 import React from 'react'
-import { FolderOpen, Plus, RefreshCw, History, Settings, Search, GitBranch, CheckCircle2, AlertCircle } from 'lucide-react'
+import { FolderOpen, Plus, RefreshCw, History, Settings, Search, GitBranch } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
 import { GitHubUser } from '../../electron/types'
 

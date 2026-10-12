@@ -87,10 +87,6 @@ export class GitService {
     this.gitPath = newPath?.trim() || 'git'
   }
 
-  public getGitPath(): string {
-    return this.gitPath
-  }
-
   /**
    * Helper to scrub sensitive GitHub tokens from strings
    */
@@ -1201,21 +1197,6 @@ ${commonSecurity}`
   }
 
   /**
-   * Stage all and commit with safe message and author fallback
-   */
-  public async addAndCommit(
-    projectPath: string,
-    message: string,
-    author?: { name?: string; email?: string }
-  ): Promise<string> {
-    await this.exec(['add', '.'], projectPath)
-    const authorArgs = await this.ensureAuthorConfig(projectPath, author)
-    const trimmedMessage = message.trim() || 'Update project'
-    const { stdout } = await this.exec([...authorArgs, 'commit', '-m', trimmedMessage], projectPath)
-    return stdout
-  }
-
-  /**
    * Add remote origin (idempotent)
    */
   public async addRemote(projectPath: string, name: string = 'origin', url: string): Promise<void> {
@@ -1585,13 +1566,5 @@ ${commonSecurity}`
     } catch {
       return []
     }
-  }
-
-  /**
-   * Commit'li ama hiç push edilmemiş projelerde kullanıcıyı bilgilendirir.
-   */
-  public async isFullySynced(projectPath: string): Promise<boolean> {
-    const { ahead, behind } = await this.getAheadBehind(projectPath)
-    return ahead === 0 && behind === 0
   }
 }

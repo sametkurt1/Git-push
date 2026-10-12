@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
 import { Project } from '../../electron/types'
-import { formatRelativeTime, getTechStackColor } from '../utils/formatters'
+import { getTechStackColor } from '../utils/formatters'
 
 interface ProjectCardProps {
   project: Project

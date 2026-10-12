@@ -42,16 +42,11 @@ export class StoreService {
     }
   }
 
-  public isEncryptionAvailable(): boolean {
-    return this.encryptionAvailable
-  }
-
   private getDefaultSettings(): AppSettings {
     return {
       gitPath: 'git',
       githubToken: '',
       lastScannedDir: '',
-      savedDirectories: [],
       customProjects: [],
       autoScanOnStartup: true,
       autoCheckIntervalMinutes: 5,
@@ -93,7 +88,6 @@ export class StoreService {
         ...this.getDefaultSettings(),
         ...sanitized,
         githubToken: token,
-        savedDirectories: Array.isArray(sanitized.savedDirectories) ? sanitized.savedDirectories : [],
         customProjects: Array.isArray(sanitized.customProjects) ? sanitized.customProjects : [],
       }
     } catch (e) {
@@ -149,7 +143,6 @@ export class StoreService {
     // Shallow copy + array kopyaları
     return {
       ...this.settings,
-      savedDirectories: [...this.settings.savedDirectories],
       customProjects: [...this.settings.customProjects],
     }
   }

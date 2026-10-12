@@ -49,10 +49,6 @@ export class GitHubService {
     this.clientId = clientId?.trim() || ''
   }
 
-  public getClientId(): string {
-    return this.clientId
-  }
-
   public hasClientId(): boolean {
     return this.clientId.length > 0
   }

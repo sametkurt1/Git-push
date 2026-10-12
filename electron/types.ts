@@ -139,7 +139,6 @@ export interface AppSettings {
   gitPath: string
   githubToken: string
   lastScannedDir: string
-  savedDirectories: string[]
   customProjects: string[]
   autoScanOnStartup: boolean
   autoCheckIntervalMinutes: number

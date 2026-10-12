@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { FolderOpen, Plus, RefreshCw, AlertTriangle, FolderSearch, X, CheckCircle2 } from 'lucide-react'
 import {
   Project,
@@ -24,7 +24,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   gitPath: 'git',
   githubToken: '',
   lastScannedDir: '',
-  savedDirectories: [],
   customProjects: [],
   autoScanOnStartup: true,
   autoCheckIntervalMinutes: 5,
@@ -155,7 +154,8 @@ export default function App() {
         if (cancelled) return
         setHistoryLogs(logs)
 
-        // 4. Son klasörü tara (refreshRemote=false: açılış hızlı olsun)
+        // 4. Son klasörü ve eklenen tekil projeleri tara (refreshRemote=false: açılış hızlı olsun)
+        const initialProjects: Project[] = []
         if (savedSettings.autoScanOnStartup && savedSettings.lastScannedDir) {
           setCurrentDir(savedSettings.lastScannedDir)
           try {
@@ -163,12 +163,26 @@ export default function App() {
               savedSettings.lastScannedDir,
               false
             )
-            if (!cancelled) setProjects(scanned)
+            initialProjects.push(...scanned)
           } catch (e) {
             console.error('Başlangıç taraması başarısız:', e)
             showToast('error', 'Son kullanılan klasör taranamadı.')
           }
         }
+
+        if (savedSettings.customProjects && savedSettings.customProjects.length > 0) {
+          for (const customPath of savedSettings.customProjects) {
+            try {
+              const single = await window.electronAPI.scanSingleProject(customPath, false)
+              if (single && !initialProjects.some((p) => p.path === single.path)) {
+                initialProjects.push(single)
+              }
+            } catch {
+              // Ulaşılamayan özel klasörler sessizce atlanır
+            }
+          }
+        }
+        if (!cancelled) setProjects(initialProjects)
       } catch (err) {
         console.error('Başlangıç hatası:', err)
         showToast('error', 'Uygulama başlatılırken bir hata oluştu.')
@@ -274,6 +288,18 @@ export default function App() {
     try {
       // Manuel yenileme: uzak referansları da tazele
       const scanned = await window.electronAPI.scanDirectory(currentDir, true)
+      if (settings.customProjects && settings.customProjects.length > 0) {
+        for (const customPath of settings.customProjects) {
+          try {
+            const single = await window.electronAPI.scanSingleProject(customPath, true)
+            if (single && !scanned.some((p) => p.path === single.path)) {
+              scanned.push(single)
+            }
+          } catch {
+            // Ulaşılamayan klasörler atlanır
+          }
+        }
+      }
       if (!mountedRef.current) return
       setProjects((prev) => mergeProjects(prev, scanned))
       await reloadHistory()
@@ -282,7 +308,7 @@ export default function App() {
     } finally {
       if (mountedRef.current) setIsRefreshing(false)
     }
-  }, [currentDir, handleSelectDirectory, reloadHistory, showToast])
+  }, [currentDir, settings.customProjects, handleSelectDirectory, reloadHistory, showToast])
 
   const handleRefreshSingleProject = useCallback(
     async (project: Project) => {
@@ -560,26 +586,6 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#0b0f17] text-slate-100 select-none">
-      {/* Git yokken uygulamayı kullanılamaz gibi göster */}
-      {gitInfo && !gitInfo.installed && (
-        <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center p-8">
-          <AlertTriangle className="w-12 h-12 text-rose-400" />
-          <div>
-            <h2 className="text-lg font-bold text-white mb-2">Git kurulu değil</h2>
-            <p className="text-xs text-slate-400 max-w-md">
-              Bu uygulama Git komutlarını çalıştırarak projeleri yönetir. Başlamak için Git'i
-              kurun veya Ayarlar bölümünde doğru Git yolunu girin.
-            </p>
-          </div>
-          <button
-            onClick={() => setIsSettingsOpen(true)}
-            className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-colors"
-          >
-            Ayarları Aç
-          </button>
-        </div>
-      )}
-
       <Header
         user={currentUser}
         searchTerm={searchTerm}
@@ -603,9 +609,7 @@ export default function App() {
         />
       )}
 
-      <main
-        className={`flex-1 overflow-y-auto p-6 ${gitInfo && !gitInfo.installed ? 'hidden' : ''}`}
-      >
+      <main className="flex-1 overflow-y-auto p-6">
         {isLoading ? (
           <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-3">
             <RefreshCw className="w-8 h-8 animate-spin text-indigo-400" />
@@ -815,6 +819,7 @@ export default function App() {
           setGitInfo(res)
           if (res.installed) setIsNoGitOpen(false)
         }}
+        onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenDownload={() => window.electronAPI.openExternal('https://git-scm.com/download/win').catch(() => {})}
       />
     </div>

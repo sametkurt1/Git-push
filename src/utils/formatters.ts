@@ -37,15 +37,6 @@ export function getStatusBadgeInfo(status: string) {
   }
 }
 
-/**
- * Çok satırlı metni kısaltır - UI'da uzun hata mesajlarını taşırmak için
- */
-export function truncate(text: string, max = 80): string {
-  if (!text) return ''
-  const clean = text.replace(/\s+/g, ' ').trim()
-  return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`
-}
-
 export function getTechStackColor(tech: string) {
   switch (tech) {
     case 'Node.js':
