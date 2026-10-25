@@ -1,4 +1,4 @@
-import { CreateReleaseOptions, GitHubRelease, GitHubUser } from './types'
+import { CreateReleaseOptions, GitHubRelease, GitHubUser, RemoteGitHubRepo } from './types'
 
 /**
  * GitHub Device Flow için OAuth App Client ID.
@@ -135,6 +135,56 @@ export class GitHubService {
       publicRepos: data.public_repos || 0,
       totalPrivateRepos: data.total_private_repos || 0,
     }
+  }
+
+  /**
+   * Giriş yapmış kullanıcının tüm GitHub depolarını listeler
+   */
+  public async listUserRepositories(token: string): Promise<RemoteGitHubRepo[]> {
+    if (!token || !token.trim()) {
+      return []
+    }
+
+    const url = `${this.apiBase}/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator`
+    let res: Response
+    try {
+      res = await this.request(url, {
+        headers: this.buildHeaders(token.trim()),
+      })
+    } catch (err: any) {
+      throw new Error(GitHubService.describeNetworkError(err))
+    }
+
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new Error('GitHub token geçersiz veya süresi dolmuş.')
+      }
+      if (res.status === 403 || res.status === 429) {
+        throw new Error('GitHub API istek limiti aşıldı. Depolar alınamadı.')
+      }
+      throw new Error(`Depolar alınamadı (${res.status}): ${res.statusText}`)
+    }
+
+    const data: any[] = await res.json()
+    return data.map((r: any) => ({
+      id: r.id,
+      name: r.name,
+      fullName: r.full_name,
+      owner: r.owner?.login || '',
+      avatarUrl: r.owner?.avatar_url || '',
+      description: r.description || null,
+      htmlUrl: r.html_url,
+      cloneUrl: r.clone_url,
+      sshUrl: r.ssh_url,
+      isPrivate: !!r.private,
+      isFork: !!r.fork,
+      language: r.language || null,
+      stars: r.stargazers_count || 0,
+      updatedAt: r.updated_at,
+      pushedAt: r.pushed_at,
+      defaultBranch: r.default_branch || 'main',
+      size: r.size || 0,
+    }))
   }
 
   /**

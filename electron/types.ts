@@ -100,12 +100,54 @@ export interface PushStepProgress {
   rawOutput?: string
 }
 
+export interface PullStepProgress {
+  step: 'validating' | 'git_fetch' | 'git_pull' | 'completed' | 'error'
+  message: string
+  percent: number
+  rawOutput?: string
+}
+
+export interface CloneStepProgress {
+  step: 'validating' | 'git_clone' | 'completed' | 'error'
+  message: string
+  percent: number
+  rawOutput?: string
+}
+
+export interface RemoteGitHubRepo {
+  id: number
+  name: string
+  fullName: string
+  owner: string
+  avatarUrl: string
+  description: string | null
+  htmlUrl: string
+  cloneUrl: string
+  sshUrl: string
+  isPrivate: boolean
+  isFork: boolean
+  language: string | null
+  stars: number
+  updatedAt: string
+  pushedAt: string
+  defaultBranch: string
+  size: number
+}
+
+export interface IncomingCommit {
+  hash: string
+  message: string
+  author: string
+  relativeTime: string
+  date: string
+}
+
 export interface ActivityLog {
   id: string
   timestamp: number
   projectPath: string
   projectName: string
-  action: 'push' | 'create_repo' | 'init_git' | 'connect_remote' | 'gitignore_created' | 'env_protected' | 'release'
+  action: 'push' | 'pull' | 'clone' | 'create_repo' | 'init_git' | 'connect_remote' | 'gitignore_created' | 'env_protected' | 'release'
   status: 'success' | 'failed'
   details: string
 }

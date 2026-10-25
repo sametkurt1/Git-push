@@ -6,7 +6,7 @@ import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { StoreService } from './storeService'
 import { ProjectScanner } from './projectScanner'
-import { GitHubUser, PushStepProgress, TechStack, CreateReleaseOptions } from './types'
+import { GitHubUser, PushStepProgress, PullStepProgress, CloneStepProgress, TechStack, CreateReleaseOptions } from './types'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -19,6 +19,10 @@ let currentUser: GitHubUser | null = null
 
 /** Aynı proje için eşzamanlı push engeli */
 const activePushes = new Map<string, Promise<unknown>>()
+/** Aynı proje için eşzamanlı pull engeli */
+const activePulls = new Map<string, Promise<unknown>>()
+/** Aynı hedef klasör için eşzamanlı clone engeli */
+const activeClones = new Map<string, Promise<unknown>>()
 
 // ==========================================
 // SINGLE INSTANCE
@@ -211,10 +215,7 @@ app.on('window-all-closed', () => {
 function registerIpcHandlers() {
   // Tüm handler'ları sarmalayıcıyla kaydet: reject yerine düzenli hata nesnesi döner,
   // böylece renderer'da modalın donmasına neden olan unhandled rejection olmaz.
-  //
-  // DİKKAT: `fn` yalnızca renderer'ın gönderdiği argümanları alır; event nesnesi
-  // wrapper tarafından elenir. (Event'i de bekleyen bir handler yazılırsa argümanlar
-  // bir kayar ve hatalı değerlere ulaşır.)
+  // Her handler tutarlı olarak (event: Electron.IpcMainInvokeEvent, ...args) imzasını alır.
   const handle = <T>(
     channel: string,
     fn: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => Promise<T> | T
@@ -234,10 +235,10 @@ function registerIpcHandlers() {
   }
 
   // ---- Git kurulumu ----
-  handle('git:check-installed', async () => await gitService.checkInstalled())
+  handle('git:check-installed', async (_event: Electron.IpcMainInvokeEvent) => await gitService.checkInstalled())
 
   // ---- Klasör seçimi ----
-  handle('dialog:select-directory', async () => {
+  handle('dialog:select-directory', async (_event: Electron.IpcMainInvokeEvent) => {
     if (!mainWindow) return null
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Projeler Klasörünü Seçin',
@@ -248,7 +249,7 @@ function registerIpcHandlers() {
   })
 
   // ---- Tarama ----
-  handle('git:scan-directory', async (_: unknown, rootDir: string, refreshRemote?: boolean) => {
+  handle('git:scan-directory', async (_event: Electron.IpcMainInvokeEvent, rootDir: string, refreshRemote?: boolean) => {
     if (!rootDir || typeof rootDir !== 'string') {
       throw new Error('Geçersiz klasör yolu.')
     }
@@ -256,7 +257,7 @@ function registerIpcHandlers() {
     return await projectScanner.scanDirectory(rootDir, currentUser, token, { refreshRemote })
   })
 
-  handle('git:scan-single-project', async (_: unknown, projectPath: string, refreshRemote?: boolean) => {
+  handle('git:scan-single-project', async (_event: Electron.IpcMainInvokeEvent, projectPath: string, refreshRemote?: boolean) => {
     if (!projectPath || typeof projectPath !== 'string') {
       throw new Error('Geçersiz proje yolu.')
     }
@@ -265,11 +266,11 @@ function registerIpcHandlers() {
   })
 
   // ---- Shell entegrasyonları ----
-  handle('shell:open-terminal', async (_: unknown, targetPath: string) => {
+  handle('shell:open-terminal', async (_event: Electron.IpcMainInvokeEvent, targetPath: string) => {
     return await openTerminalIn(targetPath)
   })
 
-  handle('shell:open-folder', async (_: unknown, targetPath: string) => {
+  handle('shell:open-folder', async (_event: Electron.IpcMainInvokeEvent, targetPath: string) => {
     if (!targetPath || !fs.existsSync(targetPath)) {
       throw new Error('Klasör bulunamadı.')
     }
@@ -278,12 +279,12 @@ function registerIpcHandlers() {
     return true
   })
 
-  handle('shell:open-external', async (_: unknown, url: string) => {
+  handle('shell:open-external', async (_event: Electron.IpcMainInvokeEvent, url: string) => {
     return openExternalSafely(url)
   })
 
   // ---- .gitignore işlemleri ----
-  handle('git:add-env-to-gitignore', (_: unknown, projectPath: string) => {
+  handle('git:add-env-to-gitignore', (_event: Electron.IpcMainInvokeEvent, projectPath: string) => {
     if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
     const changed = gitService.addEnvToGitIgnore(projectPath)
     storeService.addHistory({
@@ -298,7 +299,7 @@ function registerIpcHandlers() {
     return true
   })
 
-  handle('git:create-gitignore', (_: unknown, projectPath: string, techStack: TechStack) => {
+  handle('git:create-gitignore', (_event: Electron.IpcMainInvokeEvent, projectPath: string, techStack: TechStack) => {
     if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
     const template = gitService.getGitIgnoreTemplate(techStack || 'General')
     // Var olan .gitignore ÜZERİNE YAZILMAZ, sadece eksik güvenlik kuralları eklenir
@@ -315,7 +316,7 @@ function registerIpcHandlers() {
     return true
   })
 
-  handle('git:clean-oversized-files', async (_: unknown, projectPath: string) => {
+  handle('git:clean-oversized-files', async (_event: Electron.IpcMainInvokeEvent, projectPath: string) => {
     if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
     const res = await gitService.cleanOversizedFilesFromGit(projectPath)
     storeService.addHistory({
@@ -335,6 +336,48 @@ function registerIpcHandlers() {
       return await runPush(event, projectPath, commitMessage)
     }
   )
+
+  // ---- Pull ----
+  handle(
+    'git:pull-project',
+    async (event: Electron.IpcMainInvokeEvent, projectPath: string) => {
+      return await runPull(event, projectPath)
+    }
+  )
+
+  handle('git:get-incoming-commits', async (_event: Electron.IpcMainInvokeEvent, projectPath: string) => {
+    const token = storeService.getSettings().githubToken
+    return await gitService.getIncomingCommits(projectPath, 'origin', undefined, token, currentUser?.login)
+  })
+
+  // ---- Clone / İndir ----
+  handle(
+    'git:clone-repo',
+    async (event: Electron.IpcMainInvokeEvent, cloneUrl: string, targetDirectory: string) => {
+      return await runClone(event, cloneUrl, targetDirectory)
+    }
+  )
+
+  handle('git:get-default-projects-dir', async (_event: Electron.IpcMainInvokeEvent) => {
+    const settings = storeService.getSettings()
+    if (settings.lastScannedDir && fs.existsSync(settings.lastScannedDir)) {
+      return settings.lastScannedDir
+    }
+    const docs = app.getPath('documents')
+    const proj = path.join(docs, 'Projeler')
+    if (!fs.existsSync(proj)) {
+      try {
+        fs.mkdirSync(proj, { recursive: true })
+      } catch {}
+    }
+    return proj
+  })
+
+  handle('github:list-user-repos', async (_event: Electron.IpcMainInvokeEvent) => {
+    const token = storeService.getSettings().githubToken
+    if (!token) return []
+    return await githubService.listUserRepositories(token)
+  })
 
   // ---- Repo oluştur + ilk push ----
   handle(
@@ -369,7 +412,7 @@ function registerIpcHandlers() {
   )
 
   // ---- GitHub auth ----
-  handle('github:verify-token', async (_: unknown, token: string) => {
+  handle('github:verify-token', async (_event: Electron.IpcMainInvokeEvent, token: string) => {
     try {
       const user = await githubService.verifyToken(token)
       currentUser = user
@@ -382,7 +425,7 @@ function registerIpcHandlers() {
     }
   })
 
-  handle('github:detect-system-account', async () => {
+  handle('github:detect-system-account', async (_event: Electron.IpcMainInvokeEvent) => {
     try {
       const systemToken = await gitService.getSystemGitHubToken()
       if (!systemToken) {
@@ -403,7 +446,7 @@ function registerIpcHandlers() {
     }
   })
 
-  handle('github:start-device-flow', async () => {
+  handle('github:start-device-flow', async (_event: Electron.IpcMainInvokeEvent) => {
     try {
       if (!githubService.hasClientId()) {
         return {
@@ -420,7 +463,7 @@ function registerIpcHandlers() {
     }
   })
 
-  handle('github:poll-device-flow', async (_: unknown, deviceCode: string) => {
+  handle('github:poll-device-flow', async (_event: Electron.IpcMainInvokeEvent, deviceCode: string) => {
     try {
       const pollResult = await githubService.pollDeviceToken(deviceCode)
       if (pollResult.status === 'success' && pollResult.token) {
@@ -437,7 +480,7 @@ function registerIpcHandlers() {
     }
   })
 
-  handle('github:disconnect', async () => {
+  handle('github:disconnect', async (_event: Electron.IpcMainInvokeEvent) => {
     currentUser = null
     storeService.saveSettings({ githubToken: '' })
     githubService.clearRepoCache()
@@ -445,17 +488,17 @@ function registerIpcHandlers() {
     return true
   })
 
-  handle('github:check-repo', async (_: unknown, owner: string, repo: string) => {
+  handle('github:check-repo', async (_event: Electron.IpcMainInvokeEvent, owner: string, repo: string) => {
     const token = storeService.getSettings().githubToken
     return await githubService.checkRepoExistsCached(owner, repo, token)
   })
 
-  handle('github:get-current-user', async () => currentUser)
+  handle('github:get-current-user', async (_event: Electron.IpcMainInvokeEvent) => currentUser)
 
   // ---- Store ----
-  handle('store:get-settings', async () => storeService.getSettings())
+  handle('store:get-settings', async (_event: Electron.IpcMainInvokeEvent) => storeService.getSettings())
 
-  handle('store:save-settings', async (_: unknown, newSettings: any) => {
+  handle('store:save-settings', async (_event: Electron.IpcMainInvokeEvent, newSettings: any) => {
     if (!newSettings || typeof newSettings !== 'object') {
       throw new Error('Geçersiz ayar verisi.')
     }
@@ -484,14 +527,14 @@ function registerIpcHandlers() {
     return storeService.saveSettings(safe)
   })
 
-  handle('store:get-history', async () => storeService.getHistory())
-  handle('store:clear-history', async () => {
+  handle('store:get-history', async (_event: Electron.IpcMainInvokeEvent) => storeService.getHistory())
+  handle('store:clear-history', async (_event: Electron.IpcMainInvokeEvent) => {
     storeService.clearHistory()
     return true
   })
 
   // ---- Release ----
-  handle('github:create-release', async (_: unknown, options: CreateReleaseOptions) => {
+  handle('github:create-release', async (_event: Electron.IpcMainInvokeEvent, options: CreateReleaseOptions) => {
     const token = storeService.getSettings().githubToken
     if (!token) {
       return { success: false, error: 'GitHub hesabınız bağlı değil. Lütfen Ayarlar\'dan giriş yapın.' }
@@ -511,17 +554,17 @@ function registerIpcHandlers() {
     }
   })
 
-  handle('github:list-releases', async (_: unknown, owner: string, repo: string) => {
+  handle('github:list-releases', async (_event: Electron.IpcMainInvokeEvent, owner: string, repo: string) => {
     const token = storeService.getSettings().githubToken
     return await githubService.listReleases(token, owner, repo)
   })
 
   // ---- Git bilgileri ----
-  handle('git:get-tags', async (_: unknown, projectPath: string) => {
+  handle('git:get-tags', async (_event: Electron.IpcMainInvokeEvent, projectPath: string) => {
     return await gitService.getTags(projectPath)
   })
 
-  handle('git:get-recent-commits', async (_: unknown, projectPath: string, count: number) => {
+  handle('git:get-recent-commits', async (_event: Electron.IpcMainInvokeEvent, projectPath: string, count: number) => {
     return await gitService.getRecentCommits(projectPath, count)
   })
 }
@@ -598,13 +641,13 @@ async function runPush(
     throw new Error('Proje klasörü bulunamadı.')
   }
 
-  // Aynı proje için eşzamanlı push engeli
-  if (activePushes.has(projectPath)) {
+  // Aynı proje için eşzamanlı push veya pull engeli
+  if (activePushes.has(projectPath) || activePulls.has(projectPath)) {
     return {
       success: false,
       error: {
         title: 'İşlem Zaten Devam Ediyor',
-        message: 'Bu proje için zaten bir push işlemi çalışıyor. Lütfen bekleyin.',
+        message: 'Bu proje için zaten bir Git işlemi (Push/Pull) çalışıyor. Lütfen bekleyin.',
         suggestions: [],
         rawStderr: '',
       },
@@ -708,7 +751,7 @@ async function performPush(
       }
     }
 
-    // 3) Commit
+    // 3) Commit (Dil bağımsız kontrol: yalnızca gerçekten sahnelenmiş/değişmiş dosya varsa commit çalıştır)
     sendProgress({
       step: 'git_commit',
       message: 'Commit oluşturuluyor...',
@@ -722,16 +765,19 @@ async function performPush(
     })
 
     let commitCreated = false
-    try {
-      await gitService.exec([...authorFlags, 'commit', '-m', msg], projectPath)
-      commitCreated = true
-    } catch (commitErr: any) {
-      const lower = `${commitErr.stderr || ''}\n${commitErr.message || ''}`.toLowerCase()
-      const nothingToCommit =
-        lower.includes('nothing to commit') ||
-        lower.includes('working tree clean') ||
-        lower.includes('no changes added to commit')
-      if (!nothingToCommit) throw commitErr
+    const stagedOrChanged = await gitService.getStatus(projectPath)
+    if (stagedOrChanged.length > 0) {
+      try {
+        await gitService.exec([...authorFlags, 'commit', '-m', msg], projectPath)
+        commitCreated = true
+      } catch (commitErr: any) {
+        const lower = `${commitErr.stderr || ''}\n${commitErr.message || ''}`.toLowerCase()
+        const nothingToCommit =
+          lower.includes('nothing to commit') ||
+          lower.includes('working tree clean') ||
+          lower.includes('no changes added to commit')
+        if (!nothingToCommit) throw commitErr
+      }
     }
 
     // 4) Push
@@ -741,7 +787,13 @@ async function performPush(
       percent: 85,
     })
 
-    const branch = (await gitService.getBranch(projectPath)) || 'main'
+    const currentBranch = await gitService.getBranch(projectPath)
+    if (!currentBranch) {
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
+    }
+    const branch = currentBranch
     await gitService.push(
       projectPath,
       'origin',
@@ -792,6 +844,254 @@ async function performPush(
       projectName,
       projectPath,
       action: 'push',
+      status: 'failed',
+      details: formatted.message,
+    })
+
+    return { success: false, error: formatted }
+  }
+}
+
+/**
+ * Pull işlemi. Eşzamanlı Git işlemlerini engeller ve ilerlemeyi canlı aktarır.
+ */
+async function runPull(event: Electron.IpcMainInvokeEvent, projectPath: string) {
+  if (!projectPath || !fs.existsSync(projectPath)) {
+    throw new Error('Proje klasörü bulunamadı.')
+  }
+
+  if (activePulls.has(projectPath) || activePushes.has(projectPath)) {
+    return {
+      success: false,
+      error: {
+        title: 'İşlem Zaten Devam Ediyor',
+        message: 'Bu proje için zaten bir Git işlemi (Push/Pull) çalışıyor. Lütfen bekleyin.',
+        suggestions: [],
+        rawStderr: '',
+      },
+    }
+  }
+
+  const task = performPull(event, projectPath)
+  activePulls.set(projectPath, task)
+  try {
+    return await task
+  } finally {
+    activePulls.delete(projectPath)
+  }
+}
+
+async function performPull(event: Electron.IpcMainInvokeEvent, projectPath: string) {
+  const sender = event.sender
+  const sendProgress = (progress: PullStepProgress) => {
+    if (!sender.isDestroyed()) {
+      sender.send('pull:progress', { projectPath, ...progress })
+    }
+  }
+
+  const projectName = path.basename(projectPath)
+  const settings = storeService.getSettings()
+  const token = settings.githubToken
+
+  try {
+    sendProgress({
+      step: 'validating',
+      message: 'Uzak depo ve yerel dal kontrolleri yapılıyor...',
+      percent: 15,
+    })
+
+    if (!gitService.isGitRepo(projectPath)) {
+      throw new Error('Klasör bir Git repository değil.')
+    }
+
+    const remoteInfo = await gitService.getRemoteInfo(projectPath)
+    if (!remoteInfo.hasRemote) {
+      throw new Error(
+        'Bu projede GitHub bağlantısı (remote) yok. Önce "Bağla" veya "GITHUB REPOSITORY OLUŞTUR" butonunu kullanın.'
+      )
+    }
+
+    if (!currentUser && token) {
+      try {
+        currentUser = await githubService.verifyToken(token)
+      } catch {
+        // yok sayılabilir
+      }
+    }
+
+    sendProgress({
+      step: 'git_fetch',
+      message: "GitHub'dan son commitler alınıyor...",
+      percent: 35,
+    })
+
+    const branch = (await gitService.getBranch(projectPath)) || 'main'
+
+    const result = await gitService.pull(
+      projectPath,
+      'origin',
+      branch,
+      token,
+      currentUser?.login,
+      (streamMsg, streamPct) => {
+        sendProgress({
+          step: 'git_pull',
+          message: streamMsg,
+          percent: streamPct ?? 75,
+        })
+      }
+    )
+
+    sendProgress({
+      step: 'completed',
+      message: result.message || 'Başarıyla çekildi! Yerel repository güncel.',
+      percent: 100,
+    })
+
+    storeService.addHistory({
+      projectName,
+      projectPath,
+      action: 'pull',
+      status: 'success',
+      details: `${result.message} (${branch} branch)`,
+    })
+
+    return { success: true, message: result.message, rawOutput: result.rawOutput }
+  } catch (err: any) {
+    const formatted = gitService.formatGitError(err)
+    sendProgress({
+      step: 'error',
+      message: formatted.message,
+      percent: 0,
+      rawOutput: formatted.rawStderr,
+    })
+
+    storeService.addHistory({
+      projectName,
+      projectPath,
+      action: 'pull',
+      status: 'failed',
+      details: formatted.message,
+    })
+
+    return { success: false, error: formatted }
+  }
+}
+
+/**
+ * Clone / İndir işlemi. Uzak depoyu bilgisayara indirir ve projeyi otomatik tarar.
+ */
+async function runClone(
+  event: Electron.IpcMainInvokeEvent,
+  cloneUrl: string,
+  targetDirectory: string
+) {
+  if (!cloneUrl || !targetDirectory) {
+    throw new Error('Clone URL ve hedef klasör belirtilmelidir.')
+  }
+
+  if (activeClones.has(targetDirectory)) {
+    return {
+      success: false,
+      error: {
+        title: 'İşlem Zaten Devam Ediyor',
+        message: 'Bu klasör için zaten bir indirme işlemi devam ediyor. Lütfen bekleyin.',
+        suggestions: [],
+        rawStderr: '',
+      },
+    }
+  }
+
+  const task = performClone(event, cloneUrl, targetDirectory)
+  activeClones.set(targetDirectory, task)
+  try {
+    return await task
+  } finally {
+    activeClones.delete(targetDirectory)
+  }
+}
+
+async function performClone(
+  event: Electron.IpcMainInvokeEvent,
+  cloneUrl: string,
+  targetDirectory: string
+) {
+  const sender = event.sender
+  const sendProgress = (progress: CloneStepProgress) => {
+    if (!sender.isDestroyed()) {
+      sender.send('clone:progress', { targetDirectory, ...progress })
+    }
+  }
+
+  const projectName = path.basename(targetDirectory)
+  const settings = storeService.getSettings()
+  const token = settings.githubToken
+
+  try {
+    sendProgress({
+      step: 'validating',
+      message: 'Klasör ve bağlantı kontrolleri yapılıyor...',
+      percent: 10,
+    })
+
+    if (!currentUser && token) {
+      try {
+        currentUser = await githubService.verifyToken(token)
+      } catch {
+        // ignore
+      }
+    }
+
+    const cloneRes = await gitService.cloneRepo(
+      cloneUrl,
+      targetDirectory,
+      token,
+      currentUser?.login,
+      (streamMsg, streamPct) => {
+        sendProgress({
+          step: 'git_clone',
+          message: streamMsg,
+          percent: streamPct ?? 50,
+        })
+      }
+    )
+
+    sendProgress({
+      step: 'completed',
+      message: 'Depo başarıyla indirildi ve yerel proje listesine eklendi!',
+      percent: 100,
+    })
+
+    storeService.addHistory({
+      projectName,
+      projectPath: targetDirectory,
+      action: 'clone',
+      status: 'success',
+      details: `"${cloneUrl}" deposu "${targetDirectory}" klasörüne indirildi.`,
+    })
+
+    // İndirilen projeyi hemen tara ve proje nesnesiyle birlikte dön
+    const project = await projectScanner.scanSingleProject(
+      targetDirectory,
+      currentUser,
+      token,
+      { refreshRemote: true }
+    )
+
+    return { success: true, project, message: cloneRes.message }
+  } catch (err: any) {
+    const formatted = gitService.formatGitError(err)
+    sendProgress({
+      step: 'error',
+      message: formatted.message,
+      percent: 0,
+      rawOutput: formatted.rawStderr,
+    })
+
+    storeService.addHistory({
+      projectName,
+      projectPath: targetDirectory,
+      action: 'clone',
       status: 'failed',
       details: formatted.message,
     })

@@ -225,6 +225,37 @@ async function main() {
   mock(() => json(404, {}))
   ok((await gh.listReleases('tok', 'u', 'yok')).length === 0, '404 -> boş liste (çökmüyor)')
 
+  // ---- listUserRepositories ----
+  mock(() =>
+    json(200, [
+      {
+        id: 101,
+        name: 'my-web-app',
+        full_name: 'samet/my-web-app',
+        owner: { login: 'samet', avatar_url: 'https://avatar' },
+        description: 'Awesome web app',
+        html_url: 'https://github.com/samet/my-web-app',
+        clone_url: 'https://github.com/samet/my-web-app.git',
+        ssh_url: 'git@github.com:samet/my-web-app.git',
+        private: false,
+        fork: false,
+        language: 'TypeScript',
+        stargazers_count: 7,
+        updated_at: '2026-10-24T20:00:00Z',
+        pushed_at: '2026-10-24T20:00:00Z',
+        default_branch: 'main',
+        size: 1024,
+      },
+    ])
+  )
+  const repos = await gh.listUserRepositories('tok')
+  ok(repos.length === 1, 'listUserRepositories 1 repo döndürdü')
+  ok(repos[0].name === 'my-web-app', 'repo adı doğru')
+  ok(repos[0].language === 'TypeScript', 'dil bilgisi doğru')
+
+  // Boş token ile boş dizi
+  ok((await gh.listUserRepositories('')).length === 0, 'boş token -> boş liste döner')
+
   global.fetch = originalFetch
   console.log(`\n${passed} başarılı, ${failed} başarısız`)
   process.exit(failed ? 1 : 0)

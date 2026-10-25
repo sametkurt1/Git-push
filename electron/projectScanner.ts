@@ -28,8 +28,33 @@ const IGNORED_DIRS = new Set([
 
 /** Eşzamanlı çalıştırılacak azami proje sayısı (git süreçlerini ezmemek için) */
 const SCAN_CONCURRENCY = 6
+/** Eşzamanlı ağ / remote kontrolü sınırı (git.exe fırtınasını ve rate-limit'i önlemek için) */
+const MAX_CONCURRENT_REMOTE_CHECKS = 3
+
+class Semaphore {
+  private active = 0
+  private queue: Array<() => void> = []
+
+  constructor(private readonly max: number) {}
+
+  public async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) {
+      await new Promise<void>((resolve) => this.queue.push(resolve))
+    }
+    this.active++
+    try {
+      return await fn()
+    } finally {
+      this.active--
+      const next = this.queue.shift()
+      if (next) next()
+    }
+  }
+}
 
 export class ProjectScanner {
+  private remoteSemaphore = new Semaphore(MAX_CONCURRENT_REMOTE_CHECKS)
+
   constructor(
     private gitService: GitService,
     private githubService: GitHubService
@@ -100,10 +125,21 @@ export class ProjectScanner {
     const remoteInfo = await this.gitService.getRemoteInfo(projectPath)
     const changedFiles = await this.gitService.getStatus(projectPath)
 
-    // Uzak referansları tazele: "behind" sayısı aksi halde eski origin/<branch>
-    // verisine göre hesaplanır ve hep 0 görünürdü.
+    // Uzak referansları tazele: Önce hafif `ls-remote` ile değişiklik olup olmadığını kontrol et,
+    // sadece değişiklik varsa (veya yerel izleme referansı yoksa) `git fetch` çalıştır.
     if (refreshRemote && remoteInfo.hasRemote) {
-      await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login)
+      await this.remoteSemaphore.run(async () => {
+        const needsFetch = await this.gitService.hasRemoteUpdates(
+          projectPath,
+          'origin',
+          branch,
+          githubToken,
+          currentUser?.login
+        )
+        if (needsFetch) {
+          await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login)
+        }
+      })
     }
 
     const { ahead, behind, hasUpstream } = await this.gitService.getAheadBehind(projectPath, branch)

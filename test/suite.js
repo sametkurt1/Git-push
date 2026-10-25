@@ -694,6 +694,93 @@ async function runTests() {
   assert(sensitiveIdx < cleanIdx, 'Hassas dosya uyarısı olan projeler üstte sıralanıyor')
 
   // ------------------------------------------------------------------
+  section('TEST 22: GitService pull & getIncomingCommits')
+  const pullTestDir = path.join(FIXTURE_DIR, 'pull-tests')
+  fs.mkdirSync(pullTestDir, { recursive: true })
+
+  const bareRemote = path.join(pullTestDir, 'remote.git')
+  git(['init', '--bare', bareRemote], pullTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], bareRemote)
+
+  // Local A
+  const localA = path.join(pullTestDir, 'localA')
+  fs.mkdirSync(localA, { recursive: true })
+  git(['init', '-b', 'main'], localA)
+  fs.writeFileSync(path.join(localA, 'README.md'), '# Original Project\n', 'utf8')
+  git(['add', '.'], localA)
+  git(['commit', '-m', 'Initial commit'], localA)
+  git(['remote', 'add', 'origin', bareRemote], localA)
+  git(['push', '-u', 'origin', 'main'], localA)
+
+  // Local B (GitHub gibi simüle edilir)
+  const localB = path.join(pullTestDir, 'localB')
+  git(['clone', '-b', 'main', bareRemote, localB], pullTestDir)
+  fs.writeFileSync(path.join(localB, 'README.md'), '# Original Project\nRemote change from GitHub\n', 'utf8')
+  git(['add', '.'], localB)
+  git(['commit', '-m', 'Remote change from GitHub'], localB)
+  git(['push', 'origin', 'main'], localB)
+
+  // localA'da incoming commits kontrolü
+  const incoming = await svc.getIncomingCommits(localA, 'origin', 'main')
+  assert(incoming.length === 1, `Incoming commits tespit edildi: ${incoming.length}`)
+  assert(incoming[0]?.message === 'Remote change from GitHub', `Commit mesajı doğru: ${incoming[0]?.message}`)
+
+  // localA'da pull işlemi
+  let progressCalled = false
+  const pullRes = await svc.pull(localA, 'origin', 'main', undefined, undefined, () => {
+    progressCalled = true
+  })
+  assert(pullRes.success === true, 'Pull işlemi başarılı oldu')
+  assert(progressCalled, 'Pull ilerleme geri çağrısı (progress callback) tetiklendi')
+
+  const contentA = fs.readFileSync(path.join(localA, 'README.md'), 'utf8')
+  assert(contentA.includes('Remote change from GitHub'), 'Yerel dosya uzak versiyona güncellendi')
+
+  const abAfter = await svc.getAheadBehind(localA, 'main')
+  assert(abAfter.behind === 0, `Pull sonrası behind=0 oldu (alınan: ${abAfter.behind})`)
+
+  // İkinci değişiklik: uncommitted yerel değişiklik varken autostash testi
+  fs.writeFileSync(path.join(localB, 'README.md'), '# Original Project\nSecond update from GitHub\n', 'utf8')
+  git(['add', '.'], localB)
+  git(['commit', '-m', 'Second update from GitHub'], localB)
+  git(['push', 'origin', 'main'], localB)
+
+  // localA'da kaydedilmemiş yerel dosya oluştur
+  fs.writeFileSync(path.join(localA, 'draft.txt'), 'Yerel kaydedilmemis calisma', 'utf8')
+
+  const pullRes2 = await svc.pull(localA, 'origin', 'main')
+  assert(pullRes2.success === true, 'Autostash ile yerel değişiklik varken pull başarılı oldu')
+  assert(fs.existsSync(path.join(localA, 'draft.txt')), 'Yerel kaydedilmemiş dosya autostash ile korundu')
+  const contentA2 = fs.readFileSync(path.join(localA, 'README.md'), 'utf8')
+  assert(contentA2.includes('Second update from GitHub'), 'İkinci güncelleme de başarıyla çekildi')
+
+  // Zaten güncelken pull testi
+  const pullResAlready = await svc.pull(localA, 'origin', 'main')
+  assert(pullResAlready.success === true, 'Zaten güncelken pull başarılı döner')
+  assert(pullResAlready.message.includes('zaten güncel'), 'Zaten güncel mesajı veriyor')
+
+  // ------------------------------------------------------------------
+  section('TEST 23: GitService cloneRepo')
+  const cloneTargetDir = path.join(pullTestDir, 'cloned-local')
+  let cloneProgressCalled = false
+  const cloneRes = await svc.cloneRepo(bareRemote, cloneTargetDir, undefined, undefined, () => {
+    cloneProgressCalled = true
+  })
+  assert(cloneRes.success === true, 'cloneRepo başarılı oldu')
+  assert(cloneProgressCalled, 'cloneRepo ilerleme geri çağrısı tetiklendi')
+  assert(fs.existsSync(path.join(cloneTargetDir, 'README.md')), 'Klonlanan dizinde README.md mevcut')
+  assert(svc.isGitRepo(cloneTargetDir), 'Klonlanan klasör Git repo olarak tanındı')
+
+  // Dolu klasöre klonlama engeli
+  let cloneThrew = false
+  try {
+    await svc.cloneRepo(bareRemote, cloneTargetDir)
+  } catch {
+    cloneThrew = true
+  }
+  assert(cloneThrew, 'Dolu klasöre klonlama güvenle engellendi')
+
+  // ------------------------------------------------------------------
   fs.rmSync(FIXTURE_DIR, { recursive: true, force: true })
 
   console.log('\n====================================================')

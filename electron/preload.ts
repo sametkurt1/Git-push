@@ -6,6 +6,10 @@ import {
   GitInstallInfo,
   Project,
   PushStepProgress,
+  PullStepProgress,
+  CloneStepProgress,
+  IncomingCommit,
+  RemoteGitHubRepo,
   TechStack,
   CreateReleaseOptions,
   GitHubRelease,
@@ -58,6 +62,16 @@ export interface ElectronAPI {
     projectPath: string,
     commitMessage: string
   ) => Promise<{ success: boolean; error?: FormattedGitError; committed?: boolean }>
+  pullProject: (
+    projectPath: string
+  ) => Promise<{ success: boolean; message?: string; error?: FormattedGitError; rawOutput?: string }>
+  getIncomingCommits: (projectPath: string) => Promise<IncomingCommit[]>
+  cloneRepo: (
+    cloneUrl: string,
+    targetDirectory: string
+  ) => Promise<{ success: boolean; project?: Project; message?: string; error?: FormattedGitError }>
+  listUserRepos: () => Promise<RemoteGitHubRepo[]>
+  getDefaultProjectsDir: () => Promise<string>
   initAndCreateRepo: (options: {
     projectPath: string
     repoName: string
@@ -95,6 +109,8 @@ export interface ElectronAPI {
   getHistory: () => Promise<ActivityLog[]>
   clearHistory: () => Promise<boolean>
   onPushProgress: (callback: (data: PushStepProgress & { projectPath: string }) => void) => () => void
+  onPullProgress: (callback: (data: PullStepProgress & { projectPath: string }) => void) => () => void
+  onCloneProgress: (callback: (data: CloneStepProgress & { targetDirectory: string }) => void) => () => void
   onUserChanged: (callback: (user: GitHubUser | null) => void) => () => void
   createRelease: (
     options: CreateReleaseOptions
@@ -123,6 +139,12 @@ const api: ElectronAPI = {
 
   pushProject: (projectPath: string, commitMessage: string) =>
     invoke('git:push-project', projectPath, commitMessage),
+  pullProject: (projectPath: string) => invoke('git:pull-project', projectPath),
+  getIncomingCommits: (projectPath: string) => invoke('git:get-incoming-commits', projectPath),
+  cloneRepo: (cloneUrl: string, targetDirectory: string) =>
+    invoke('git:clone-repo', cloneUrl, targetDirectory),
+  listUserRepos: () => invoke('github:list-user-repos'),
+  getDefaultProjectsDir: () => invoke('git:get-default-projects-dir'),
 
   initAndCreateRepo: (options) => invoke('git:init-and-create-repo', options),
   connectRemote: (projectPath: string, remoteUrl: string, pushAfterConnect = true) =>
@@ -152,6 +174,22 @@ const api: ElectronAPI = {
     ipcRenderer.on('push:progress', handler)
     return () => {
       ipcRenderer.removeListener('push:progress', handler)
+    }
+  },
+
+  onPullProgress: (callback) => {
+    const handler = (_: unknown, data: PullStepProgress & { projectPath: string }) => callback(data)
+    ipcRenderer.on('pull:progress', handler)
+    return () => {
+      ipcRenderer.removeListener('pull:progress', handler)
+    }
+  },
+
+  onCloneProgress: (callback) => {
+    const handler = (_: unknown, data: CloneStepProgress & { targetDirectory: string }) => callback(data)
+    ipcRenderer.on('clone:progress', handler)
+    return () => {
+      ipcRenderer.removeListener('clone:progress', handler)
     }
   },
 

@@ -1,7 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'child_process'
 import fs from 'fs'
 import path from 'path'
-import { ChangedFile, GitInstallInfo, LastCommit, TechStack } from './types'
+import { ChangedFile, GitInstallInfo, IncomingCommit, LastCommit, TechStack } from './types'
 
 /** Unit Separator - kullanılmayan güvenli ayırıcı (commit mesajlarında "|" olabilir) */
 const SEP = '\x1f'
@@ -418,6 +418,52 @@ export class GitService {
   }
 
   /**
+   * Uzak depoda yerel izleme referansına göre değişiklik olup olmadığını
+   * ağır `git fetch` çalıştırmadan `git ls-remote` ile hızlıca kontrol eder.
+   */
+  public async hasRemoteUpdates(
+    projectPath: string,
+    remote: string = 'origin',
+    branch?: string | null,
+    authToken?: string,
+    username?: string | null
+  ): Promise<boolean> {
+    try {
+      const targetBranch = branch || (await this.getBranch(projectPath))
+      if (!targetBranch) return false
+
+      let localTrackingSha = ''
+      try {
+        const { stdout } = await this.exec(
+          ['rev-parse', `refs/remotes/${remote}/${targetBranch}`],
+          projectPath,
+          undefined,
+          undefined,
+          { timeoutMs: 5000 }
+        )
+        localTrackingSha = stdout.trim()
+        if (!localTrackingSha) return true
+      } catch {
+        return true
+      }
+
+      const authArgs = this.buildAuthArgs(authToken, username)
+      const { stdout: remoteOut } = await this.exec(
+        [...authArgs, 'ls-remote', '--heads', remote, `refs/heads/${targetBranch}`],
+        projectPath,
+        undefined,
+        undefined,
+        { timeoutMs: 10000 }
+      )
+      const remoteSha = remoteOut.trim().split(/\s+/)[0] || ''
+      if (!remoteSha) return false
+      return remoteSha !== localTrackingSha
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Uzak referansları tazeler (git fetch).
    *
    * "behind" sayısı yerel `origin/<branch>` referansına göre hesaplanır.
@@ -676,7 +722,8 @@ export class GitService {
       throw new Error('Proje klasörü bir Git deposu değil.')
     }
 
-    // 1) .gitignore dosyasına kuralları ekle
+    // 1) Tespit edilen özel büyük dosyaları belirle ve .gitignore kurallarına dahil et
+    const oversized = await this.checkOversizedFiles(projectPath)
     const gitignorePath = path.join(projectPath, '.gitignore')
     const rulesToAdd = [
       '# Dependencies & outputs (auto-added to prevent 100MB+ push rejects)',
@@ -689,6 +736,7 @@ export class GitService {
       '*.exe',
       '*.zip',
       '*.tar.gz',
+      ...oversized.map((f) => f.path.replace(/\\/g, '/')),
     ]
 
     let existingContent = ''
@@ -710,7 +758,7 @@ export class GitService {
     // 2) Git cache'inden kaldır (diskten silinmez!)
     try {
       await this.exec(
-        ['rm', '-r', '--cached', '--ignore-unmatch', 'node_modules', 'release', 'dist', 'dist-electron'],
+        ['rm', '-r', '--cached', '--ignore-unmatch', '--', 'node_modules', 'release', 'dist', 'dist-electron'],
         projectPath
       )
     } catch {
@@ -718,33 +766,77 @@ export class GitService {
     }
 
     // 3) Tespit edilen özel büyük dosyaları da cached'den kaldır
-    const oversized = await this.checkOversizedFiles(projectPath)
-    for (const file of oversized) {
+    if (oversized.length > 0) {
       try {
-        await this.exec(['rm', '--cached', '--ignore-unmatch', file.path], projectPath)
+        await this.exec(
+          ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...oversized.map((f) => f.path)],
+          projectPath
+        )
       } catch {
         // ignore
       }
     }
 
-    // 4) .gitignore'u stage et ve commit oluştur
+    // 4) .gitignore'u stage et ve geçmişi yıkmadan güvenli commit / reset oluştur
     try {
-      await this.exec(['add', '.gitignore'], projectPath)
       const hasCommits = await this.hasAnyCommits(projectPath)
       if (hasCommits) {
         const branch = (await this.getBranch(projectPath)) || 'main'
-        const upstreamInfo = await this.getAheadBehind(projectPath, branch)
-        if (!upstreamInfo.hasUpstream || upstreamInfo.behind === 0) {
-          // Henüz remote'a gönderilmemiş unpushed geçmişte büyük nesneler kalmasın diye orphan dalda temizle
-          await this.exec(['checkout', '--orphan', 'clean_temp_main'], projectPath)
-          await this.exec(['add', '.'], projectPath)
-          await this.exec(['commit', '-m', 'Initial commit (cleaned large files)'], projectPath)
-          await this.exec(['branch', '-D', branch], projectPath).catch(() => {})
-          await this.exec(['branch', '-m', branch], projectPath)
-          await this.exec(['gc', '--prune=now'], projectPath).catch(() => {})
-        } else {
-          await this.exec(['commit', '-m', 'chore: untrack oversized files and update .gitignore'], projectPath)
+        const authorFlags = await this.ensureAuthorConfig(projectPath)
+
+        // Unpushed commit'lerde büyük blob var mı kontrol et
+        let baseSha = ''
+        try {
+          const { stdout } = await this.exec(['rev-parse', '@{u}'], projectPath)
+          baseSha = stdout.trim()
+        } catch {
+          try {
+            const { stdout } = await this.exec(['rev-parse', `origin/${branch}`], projectPath)
+            baseSha = stdout.trim()
+          } catch {
+            baseSha = ''
+          }
         }
+
+        if (baseSha) {
+          await this.exec(['reset', '--soft', baseSha], projectPath)
+          await this.exec(
+            ['rm', '-r', '--cached', '--ignore-unmatch', '--', 'node_modules', 'release', 'dist', 'dist-electron', ...oversized.map((f) => f.path)],
+            projectPath
+          ).catch(() => {})
+          await this.exec(['add', '.gitignore'], projectPath)
+          const stagedAfter = await this.getStatus(projectPath)
+          if (stagedAfter.some((f) => f.staged)) {
+            await this.exec(
+              [...authorFlags, 'commit', '-m', 'chore: untrack oversized files and update .gitignore'],
+              projectPath
+            )
+          }
+        } else {
+          // Remote base yoksa: commit sayısını kontrol et
+          const { stdout: countOut } = await this.exec(['rev-list', '--count', 'HEAD'], projectPath).catch(() => ({
+            stdout: '0',
+            stderr: '',
+          }))
+          const commitCount = parseInt(countOut.trim(), 10) || 0
+          await this.exec(['add', '.gitignore'], projectPath)
+          if (commitCount === 1) {
+            await this.exec(
+              [...authorFlags, 'commit', '--amend', '--no-edit'],
+              projectPath
+            )
+          } else {
+            const stagedAfter = await this.getStatus(projectPath)
+            if (stagedAfter.some((f) => f.staged)) {
+              await this.exec(
+                [...authorFlags, 'commit', '-m', 'chore: untrack oversized files and update .gitignore'],
+                projectPath
+              )
+            }
+          }
+        }
+      } else {
+        await this.exec(['add', '.gitignore'], projectPath)
       }
     } catch (e: any) {
       console.warn('Commit hatası:', e?.message)
@@ -1253,8 +1345,7 @@ ${commonSecurity}`
       )
     }
 
-    // 2) Hedef branch belirle (detached HEAD veya commit yoksa HEAD kullanılır)
-    let targetBranch = branch
+    // 2) Hedef branch belirle (detached HEAD durumunda uzak dalın üzerine yazılmasını engelle)
     const currentBranch = await this.getBranch(projectPath)
     const hasCommits = await this.hasAnyCommits(projectPath)
 
@@ -1262,11 +1353,11 @@ ${commonSecurity}`
       throw new Error('Depoda henüz hiç commit yok. Önce dosyaları commit edin.')
     }
     if (!currentBranch) {
-      // Detached HEAD: hedef branch yok, HEAD'i açık refspec ile gönder
-      targetBranch = branch || 'main'
-    } else {
-      targetBranch = currentBranch
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
     }
+    const targetBranch = currentBranch || branch
 
     const authArgs = this.buildAuthArgs(authToken, username)
     const refspec = `${targetBranch}:refs/heads/${targetBranch}`
@@ -1300,11 +1391,6 @@ ${commonSecurity}`
       return await doPush([refspec], true)
     } catch (err: any) {
       const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
-
-      // Detached HEAD: doğrudan HEAD'i hedef dala gönder
-      if (!currentBranch) {
-        return await doPush([`HEAD:refs/heads/${targetBranch}`], true)
-      }
 
       // Fast-forward reddi -> güvenli rebase + tekrar dene
       const isNonFastForward =
@@ -1341,6 +1427,259 @@ ${commonSecurity}`
         }
       }
 
+      throw err
+    }
+  }
+
+  /**
+   * Remote'dan son değişiklikleri çeker (git pull).
+   * - Uzak referansları günceller
+   * - `--autostash` kullanarak yerel değiştirilmiş dosyaları korur
+   * - Fast-forward veya rebase ile temiz birleştirir
+   */
+  public async pull(
+    projectPath: string,
+    remote: string = 'origin',
+    branch?: string | null,
+    authToken?: string,
+    username?: string | null,
+    onProgress?: (message: string, percent?: number) => void
+  ): Promise<{ success: boolean; message: string; rawOutput: string }> {
+    if (!this.isGitRepo(projectPath)) {
+      throw new Error('Proje klasörü geçerli bir Git deposu değil.')
+    }
+
+    const remotes = await this.exec(['remote'], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteNames = remotes.stdout.split(/\r?\n/).map((r) => r.trim()).filter(Boolean)
+    if (!remoteNames.includes(remote)) {
+      throw new Error(
+        `Bu projede "${remote}" remote'u tanımlı değil. Önce projeyi bir GitHub deposuna bağlayın.`
+      )
+    }
+
+    let targetBranch = branch || (await this.getBranch(projectPath))
+    if (!targetBranch) {
+      targetBranch = 'main'
+    }
+
+    const authArgs = this.buildAuthArgs(authToken, username)
+
+    onProgress?.('Uzak referanslar kontrol ediliyor...', 25)
+
+    // 1) Fetch işlemi ile önce nesneleri al
+    try {
+      await this.exec(
+        [...authArgs, 'fetch', '--quiet', remote, targetBranch],
+        projectPath,
+        undefined,
+        undefined,
+        {
+          timeoutMs: NETWORK_TIMEOUT_MS,
+          onStderr: (line) => {
+            if (line.includes('Counting objects') || line.includes('Compressing objects')) {
+              onProgress?.('Değişiklikler taranıyor...', 40)
+            } else if (line.includes('Total') || line.includes('Receiving objects')) {
+              onProgress?.('Uzak nesneler indiriliyor...', 60)
+            }
+          },
+        }
+      )
+    } catch (fetchErr: any) {
+      throw fetchErr
+    }
+
+    onProgress?.('Uzak değişiklikler birleştiriliyor (git pull)...', 75)
+
+    // 2) Pull işlemi:
+    // `--autostash`: Yerel uncommitted değişiklikler varsa stashe alır, işlem bitince geri yükler.
+    // `--rebase`: Değişiklikleri linear birleştirir (ayrı merge commit kirliliği yaratmaz).
+    const pullArgs = [
+      ...authArgs,
+      'pull',
+      '--autostash',
+      '--rebase',
+      remote,
+      targetBranch,
+    ]
+
+    try {
+      const { stdout, stderr } = await this.exec(pullArgs, projectPath, undefined, undefined, {
+        timeoutMs: NETWORK_TIMEOUT_MS,
+        onStderr: (line) => {
+          onProgress?.(line, 85)
+        },
+      })
+
+      const combined = `${stdout}\n${stderr}`.trim()
+      const isAlreadyUpToDate =
+        combined.toLowerCase().includes('already up to date') ||
+        combined.toLowerCase().includes('already up-to-date')
+
+      onProgress?.('Tamamlandı!', 100)
+
+      const message = isAlreadyUpToDate
+        ? 'Depo zaten güncel. Uzak depoda yeni bir değişiklik bulunmuyor.'
+        : 'Uzak depodaki son versiyon ve değişiklikler başarıyla çekildi.'
+
+      return {
+        success: true,
+        message,
+        rawOutput: combined,
+      }
+    } catch (err: any) {
+      const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
+
+      if (
+        raw.includes('conflict') ||
+        raw.includes('could not apply') ||
+        raw.includes('rebase in progress')
+      ) {
+        try {
+          await this.exec(['rebase', '--abort'], projectPath)
+        } catch {
+          // ignore
+        }
+        const conflict = new Error(
+          'Uzak depodaki değişiklikler ile yerel değişiklikleriniz arasında çakışma (conflict) var. ' +
+            'Veri kaybını önlemek için işlem durduruldu. Terminali açarak çakışmaları çözebilirsiniz.'
+        )
+        ;(conflict as any).stderr = err.stderr
+        ;(conflict as any).stdout = err.stdout
+        throw conflict
+      }
+
+      throw err
+    }
+  }
+
+  /**
+   * Uzak depoda olup yerelde henüz bulunmayan commit'leri listeler (HEAD..origin/<branch>).
+   */
+  public async getIncomingCommits(
+    projectPath: string,
+    remote: string = 'origin',
+    branch?: string | null,
+    authToken?: string,
+    username?: string | null
+  ): Promise<IncomingCommit[]> {
+    if (!this.isGitRepo(projectPath)) return []
+
+    const targetBranch = branch || (await this.getBranch(projectPath))
+    if (!targetBranch) return []
+
+    await this.fetchRemote(projectPath, remote, authToken, username)
+
+    try {
+      const { stdout } = await this.exec(
+        [
+          'log',
+          `HEAD..${remote}/${targetBranch}`,
+          `--format=%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%cI`,
+          '-n',
+          '50',
+        ],
+        projectPath
+      )
+      if (!stdout) return []
+      const lines = stdout.split(/\r?\n/).filter(Boolean)
+      const commits: IncomingCommit[] = []
+      for (const line of lines) {
+        const parts = line.split(SEP)
+        if (parts.length >= 5) {
+          commits.push({
+            hash: parts[0].trim(),
+            message: parts[1],
+            author: parts[2].trim(),
+            relativeTime: parts[3].trim(),
+            date: parts[4].trim(),
+          })
+        }
+      }
+      return commits
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Remote depoyu hedef klasöre klonlar (git clone).
+   */
+  public async cloneRepo(
+    cloneUrl: string,
+    targetDirectory: string,
+    authToken?: string,
+    username?: string | null,
+    onProgress?: (message: string, percent?: number) => void
+  ): Promise<{ success: boolean; message: string; rawOutput: string }> {
+    const cleanUrl = String(cloneUrl || '').trim()
+    if (!cleanUrl) {
+      throw new Error('Geçerli bir Clone URL belirtilmedi.')
+    }
+
+    if (fs.existsSync(targetDirectory)) {
+      const files = fs.readdirSync(targetDirectory)
+      if (files.length > 0) {
+        throw new Error(
+          `Hedef klasör ("${targetDirectory}") zaten mevcut ve boş değil. Lütfen farklı bir klasör adı belirleyin.`
+        )
+      }
+    }
+
+    const parentDir = path.dirname(targetDirectory)
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true })
+    }
+
+    const authArgs = this.buildAuthArgs(authToken, username)
+
+    onProgress?.('GitHub ile bağlantı kuruluyor ve depo hazırlanıyor...', 15)
+
+    const cloneArgs = [...authArgs, 'clone', '--progress', cleanUrl, targetDirectory]
+
+    try {
+      const { stdout, stderr } = await this.exec(cloneArgs, parentDir, undefined, undefined, {
+        timeoutMs: NETWORK_TIMEOUT_MS,
+        onStderr: (line) => {
+          if (line.includes('Cloning into')) {
+            onProgress?.('Depo oluşturuluyor...', 25)
+          } else if (line.includes('Counting objects')) {
+            onProgress?.('Nesneler taranıyor...', 40)
+          } else if (line.includes('Compressing objects')) {
+            onProgress?.('Nesneler sıkıştırılıyor...', 55)
+          } else if (line.includes('Receiving objects')) {
+            const match = line.match(/Receiving objects:\s+(\d+)%/i)
+            if (match) {
+              const pct = parseInt(match[1], 10)
+              onProgress?.(`Dosyalar indiriliyor (%${pct})...`, Math.round(55 + pct * 0.35))
+            } else {
+              onProgress?.('Dosyalar indiriliyor...', 75)
+            }
+          } else if (line.includes('Resolving deltas')) {
+            onProgress?.('Veriler işleniyor...', 92)
+          } else if (line.includes('Updating files')) {
+            onProgress?.('Çalışma alanı dosyaları hazırlanıyor...', 98)
+          }
+        },
+      })
+
+      onProgress?.('Tamamlandı!', 100)
+
+      return {
+        success: true,
+        message: 'Depo başarıyla bilgisayarınıza indirildi.',
+        rawOutput: `${stdout}\n${stderr}`.trim(),
+      }
+    } catch (err: any) {
+      try {
+        if (fs.existsSync(targetDirectory)) {
+          const files = fs.readdirSync(targetDirectory)
+          if (files.length <= 1 && (files.length === 0 || files[0] === '.git')) {
+            fs.rmSync(targetDirectory, { recursive: true, force: true })
+          }
+        }
+      } catch {
+        // ignore
+      }
       throw err
     }
   }

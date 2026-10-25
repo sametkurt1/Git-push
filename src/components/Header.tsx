@@ -9,6 +9,7 @@ interface HeaderProps {
   onSearchChange: (value: string) => void
   onSelectDirectory: () => void
   onAddSingleProject: () => void
+  onOpenGitHubRepos: () => void
   onRefresh: () => void
   isRefreshing: boolean
   onOpenHistory: () => void
@@ -23,6 +24,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSearchChange,
   onSelectDirectory,
   onAddSingleProject,
+  onOpenGitHubRepos,
   onRefresh,
   isRefreshing,
   onOpenHistory,
@@ -139,6 +141,16 @@ export const Header: React.FC<HeaderProps> = ({
             title="Ayarlar"
           >
             <Settings className="w-4 h-4" />
+          </button>
+
+          {/* GitHub Repolarım & İndir */}
+          <button
+            onClick={onOpenGitHubRepos}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600/20 to-indigo-600/20 hover:from-cyan-600/30 hover:to-indigo-600/30 border border-cyan-500/30 hover:border-cyan-500/50 text-cyan-300 hover:text-white text-xs font-semibold transition-all shadow-sm active:scale-95"
+            title="GitHub'daki tüm repolarınızı görün ve bilgisayarınıza indirin"
+          >
+            <GithubIcon className="w-3.5 h-3.5 text-cyan-400" />
+            <span>GitHub Repolarım</span>
           </button>
 
           {/* Add Single Project */}

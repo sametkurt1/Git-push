@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   Clock,
   ArrowUpRight,
+  ArrowDownLeft,
   RefreshCw,
   PlusCircle,
   FileWarning,
@@ -23,6 +24,7 @@ import { getTechStackColor } from '../utils/formatters'
 interface ProjectCardProps {
   project: Project
   onPushClick: (project: Project) => void
+  onPullClick: (project: Project) => void
   onViewChangesClick: (project: Project) => void
   onCreateRepoClick: (project: Project) => void
   onConnectRepoClick: (project: Project) => void
@@ -40,6 +42,7 @@ interface ProjectCardProps {
 export const ProjectCard: React.FC<ProjectCardProps> = ({
   project,
   onPushClick,
+  onPullClick,
   onViewChangesClick,
   onCreateRepoClick,
   onConnectRepoClick,
@@ -144,6 +147,15 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
             >
               <FolderOpen className="w-3.5 h-3.5" />
             </button>
+            {isGit && hasRemote && (
+              <button
+                onClick={() => onPullClick(project)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-cyan-400 hover:bg-white/[0.06] transition-colors"
+                title="GitHub'dan Güncellemeleri Çek (git pull)"
+              >
+                <ArrowDownLeft className="w-3.5 h-3.5" />
+              </button>
+            )}
             {project.githubHtmlUrl && (
               <>
                 <button
@@ -432,14 +444,25 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
               <div className="flex items-center gap-2 w-full">
                 <button
                   onClick={() => onViewChangesClick(project)}
-                  className="px-3 py-2 rounded-xl bg-[#162036] hover:bg-[#1e2c4a] border border-white/[0.08] text-slate-300 hover:text-white text-xs font-medium transition-colors"
+                  className="px-2.5 py-2 rounded-xl bg-[#162036] hover:bg-[#1e2c4a] border border-white/[0.08] text-slate-300 hover:text-white text-xs font-medium transition-colors"
                 >
                   Değişiklikler
                 </button>
+                {project.behindCount > 0 && (
+                  <button
+                    onClick={() => onPullClick(project)}
+                    disabled={isBusy}
+                    className="px-3 py-2 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 hover:text-cyan-200 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                    title="Uzak değişiklikleri yerel çalışma alanına çek"
+                  >
+                    <ArrowDownLeft className="w-3.5 h-3.5 stroke-[2.5]" />
+                    <span>PULL ({project.behindCount})</span>
+                  </button>
+                )}
                 <button
                   onClick={() => onPushClick(project)}
                   disabled={isBusy}
-                  className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 active:scale-[0.98] transition-all disabled:opacity-50"
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 active:scale-[0.98] transition-all disabled:opacity-50"
                 >
                   <ArrowUpRight className="w-4 h-4 stroke-[2.5]" />
                   <span>PUSH ET</span>
@@ -456,45 +479,34 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({
                     <ArrowUpRight className="w-4 h-4 stroke-[2.5]" />
                     <span>İLK PUSH'I YAP</span>
                   </button>
+                ) : project.behindCount > 0 || project.status === 'behind' ? (
+                  <button
+                    onClick={() => onPullClick(project)}
+                    disabled={isBusy}
+                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-bold text-xs shadow-lg shadow-cyan-600/20 active:scale-[0.98] transition-all disabled:opacity-50"
+                  >
+                    <ArrowDownLeft className="w-4 h-4 stroke-[2.5]" />
+                    <span>
+                      {project.behindCount > 0
+                        ? `PULL ET (${project.behindCount} YENİ COMMIT)`
+                        : 'PULL ET (GÜNCELLE)'}
+                    </span>
+                  </button>
                 ) : (
                   <>
-                    <div
-                      className={`flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold cursor-default border ${
-                        project.status === 'behind'
-                          ? 'bg-cyan-500/10 border-cyan-500/20 text-cyan-400'
-                          : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
-                      }`}
-                    >
-                      {project.status === 'behind' ? (
-                        <>
-                          <GitPullRequestArrow className="w-3.5 h-3.5" />
-                          <span>Push ile güncelle</span>
-                        </>
-                      ) : (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Güncel</span>
-                        </>
-                      )}
+                    <div className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold cursor-default border bg-emerald-500/10 border-emerald-500/20 text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Güncel</span>
                     </div>
-                    {project.status === 'behind' ? (
-                      <button
-                        onClick={() => onPushClick(project)}
-                        className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors"
-                      >
-                        Çek &amp; Push
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onReleaseClick(project)}
-                        className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#162036] hover:bg-[#1e2c4a] border border-cyan-500/30 text-cyan-300 hover:text-cyan-200 text-xs font-semibold transition-colors"
-                        title="GitHub Release Yayınla"
-                      >
-                        <Rocket className="w-3.5 h-3.5" />
-                        <span>Release</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => onReleaseClick(project)}
+                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#162036] hover:bg-[#1e2c4a] border border-cyan-500/30 text-cyan-300 hover:text-cyan-200 text-xs font-semibold transition-colors"
+                      title="GitHub Release Yayınla"
+                    >
+                      <Rocket className="w-3.5 h-3.5" />
+                      <span>Release</span>
+                    </button>
                   </>
                 )}
               </div>

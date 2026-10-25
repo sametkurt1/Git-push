@@ -9,6 +9,8 @@ import {
   PlusCircle,
   Link2,
   ArrowUpRight,
+  ArrowDownLeft,
+  ArrowDownToLine,
   FileCode,
   GitBranch,
   Rocket,
@@ -35,6 +37,10 @@ export const ActivityHistoryModal: React.FC<ActivityHistoryModalProps> = ({
     switch (action) {
       case 'push':
         return <ArrowUpRight className="w-4 h-4 text-emerald-400" />
+      case 'pull':
+        return <ArrowDownLeft className="w-4 h-4 text-cyan-400" />
+      case 'clone':
+        return <ArrowDownToLine className="w-4 h-4 text-cyan-400" />
       case 'create_repo':
         return <PlusCircle className="w-4 h-4 text-indigo-400" />
       case 'connect_remote':
@@ -56,6 +62,10 @@ export const ActivityHistoryModal: React.FC<ActivityHistoryModalProps> = ({
     switch (action) {
       case 'push':
         return 'Push'
+      case 'pull':
+        return 'Pull (Çekme)'
+      case 'clone':
+        return 'Repo İndirildi (Clone)'
       case 'create_repo':
         return 'Repo Oluşturuldu'
       case 'connect_remote':

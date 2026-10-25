@@ -6,6 +6,7 @@ import {
   UploadCloud,
   ShieldAlert,
   GitPullRequestArrow,
+  ArrowDownLeft,
 } from 'lucide-react'
 import { Project } from '../../electron/types'
 
@@ -16,6 +17,7 @@ interface StatsBarProps {
   activeFilter: FilterType
   onFilterChange: (filter: FilterType) => void
   onPushAllClick: () => void
+  onPullAllClick?: () => void
 }
 
 export const StatsBar: React.FC<StatsBarProps> = ({
@@ -23,6 +25,7 @@ export const StatsBar: React.FC<StatsBarProps> = ({
   activeFilter,
   onFilterChange,
   onPushAllClick,
+  onPullAllClick,
 }) => {
   const totalCount = projects.length
 
@@ -136,15 +139,27 @@ export const StatsBar: React.FC<StatsBarProps> = ({
         )}
       </div>
 
-      {needsPushCount > 0 && (
-        <button
-          onClick={onPushAllClick}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-600/30 to-amber-500/20 hover:from-amber-600/40 hover:to-amber-500/30 border border-amber-500/40 text-amber-300 hover:text-amber-200 text-xs font-semibold transition-all shadow-sm active:scale-95"
-        >
-          <UploadCloud className="w-3.5 h-3.5 text-amber-400" />
-          <span>TÜM DEĞİŞİKLİKLERİ PUSHLA ({needsPushCount})</span>
-        </button>
-      )}
+      <div className="flex items-center gap-2">
+        {needsPullCount > 0 && onPullAllClick && (
+          <button
+            onClick={onPullAllClick}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600/30 to-cyan-500/20 hover:from-cyan-600/40 hover:to-cyan-500/30 border border-cyan-500/40 text-cyan-300 hover:text-cyan-200 text-xs font-semibold transition-all shadow-sm active:scale-95"
+          >
+            <ArrowDownLeft className="w-3.5 h-3.5 text-cyan-400" />
+            <span>TÜM GÜNCELLEMELERİ ÇEK ({needsPullCount})</span>
+          </button>
+        )}
+
+        {needsPushCount > 0 && (
+          <button
+            onClick={onPushAllClick}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-600/30 to-amber-500/20 hover:from-amber-600/40 hover:to-amber-500/30 border border-amber-500/40 text-amber-300 hover:text-amber-200 text-xs font-semibold transition-all shadow-sm active:scale-95"
+          >
+            <UploadCloud className="w-3.5 h-3.5 text-amber-400" />
+            <span>TÜM DEĞİŞİKLİKLERİ PUSHLA ({needsPushCount})</span>
+          </button>
+        )}
+      </div>
     </div>
   )
 }
