@@ -311,7 +311,9 @@ export const CommitModal: React.FC<CommitModalProps> = ({
                   <h4 className="font-bold text-rose-300 text-sm">
                     {pushResult.error.title || 'Push Başarısız Oldu'}
                   </h4>
-                  <p className="text-rose-200/90 mt-1 leading-relaxed">{pushResult.error.message}</p>
+                  <p className="text-rose-200/90 mt-1 leading-relaxed">
+                    {pushResult.error.message || (typeof pushResult.error === 'string' ? pushResult.error : 'İşlem sırasında bir hata oluştu.')}
+                  </p>
                   {pushResult.error.suggestions?.length > 0 && (
                     <ul className="list-disc list-inside mt-2 space-y-1 text-rose-300/80">
                       {pushResult.error.suggestions.map((sug: string, i: number) => (

@@ -460,7 +460,9 @@ export default function App() {
         if (res.success) {
           showToast('success', 'Push başarıyla tamamlandı.')
         } else {
-          showToast('error', res.error?.message || 'Push başarısız oldu.')
+          const errObj = res.error as any
+          const msg = errObj?.message || (typeof errObj === 'string' ? errObj : 'Push başarısız oldu.')
+          showToast('error', msg)
         }
         return res
       } catch (err: any) {

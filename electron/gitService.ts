@@ -10,9 +10,9 @@ const SEP = '\x1f'
 export const GITHUB_FILE_LIMIT_BYTES = 100 * 1024 * 1024
 
 /** Varsayılan git komutu zaman aşımı */
-const DEFAULT_TIMEOUT_MS = 120_000
-/** Push gibi büyük veri taşıyan komutlar için zaman aşımı */
-export const NETWORK_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_TIMEOUT_MS = 60_000
+/** Push gibi büyük veri taşıyan komutlar için zaman aşımı (2 dakika) */
+export const NETWORK_TIMEOUT_MS = 120_000
 
 export interface ExecOptions {
   /** Zaman aşımı (ms). Varsayılan 120 sn. */
@@ -122,13 +122,14 @@ export class GitService {
         LC_ALL: 'en_US.UTF-8',
         // Hiçbir komut konsol kimlik sorusunda sıkışıp kalmasın
         GIT_TERMINAL_PROMPT: '0',
+        GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new',
         ...extraEnv,
       }
       if (opts.interactive) {
         // Git Credential Manager kendi giriş penceresini/tarayıcıyı açabilsin
         delete env.GCM_INTERACTIVE
         delete env.GCM_MODALPROMPT
-      } else {
+      } else if (!extraEnv?.GCM_INTERACTIVE) {
         env.GCM_INTERACTIVE = 'Never'
         env.GCM_MODALPROMPT = '0'
       }
@@ -242,6 +243,10 @@ export class GitService {
 
       child.on('error', (err) => finish(null, err))
       child.on('close', (code) => finish(code))
+      child.on('exit', (code) => {
+        // Windows'ta git.exe sonlandığında alt süreçlerin pipe'ları açık tutması durumunda asılı kalmayı önle
+        setTimeout(() => finish(code), 250)
+      })
     })
   }
 
@@ -1359,14 +1364,24 @@ ${commonSecurity}`
     }
     const targetBranch = currentBranch || branch
 
-    const authArgs = this.buildAuthArgs(authToken, username)
+    // Remote URL'ini tespit et (SSH vs HTTPS)
+    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteUrl = remoteUrlRes.stdout.trim()
+    const isSsh = remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')
+
+    const authArgs = isSsh ? [] : this.buildAuthArgs(authToken, username)
+    const extraEnv: Record<string, string> = {}
+    if (isSsh) {
+      extraEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
+    }
+
     const refspec = `${targetBranch}:refs/heads/${targetBranch}`
 
     const doPush = async (args: string[], setUpstream: boolean) => {
       const pushArgs = [...authArgs, 'push']
       if (setUpstream) pushArgs.push('-u')
       pushArgs.push(remote, ...args)
-      const { stdout } = await this.exec(pushArgs, projectPath, undefined, undefined, {
+      const { stdout } = await this.exec(pushArgs, projectPath, extraEnv, undefined, {
         timeoutMs: NETWORK_TIMEOUT_MS,
         onStderr: (line) => {
           if (!onProgress) return
@@ -1381,6 +1396,15 @@ ${commonSecurity}`
             onProgress('Değişiklikler taranıyor...', 70)
           } else if (line.includes('Resolving deltas:')) {
             onProgress('GitHub değişiklikleri işliyor...', 96)
+          } else if (line.includes('Everything up-to-date') || line.includes('up to date')) {
+            onProgress('Depo zaten güncel...', 95)
+          } else if (line.includes('To https://') || line.includes('To git@') || line.includes('->')) {
+            onProgress('GitHub değişiklikleri kaydediyor...', 95)
+          } else {
+            const clean = line.replace(/https?:\/\/[^\s/@]+@/g, '').trim()
+            if (clean && clean.length < 60) {
+              onProgress(clean, 85)
+            }
           }
         },
       })
@@ -1388,7 +1412,16 @@ ${commonSecurity}`
     }
 
     try {
-      return await doPush([refspec], true)
+      // 1) Standart branch adı ile pushla (eski kararlı sürümlerdeki gibi: git push -u origin <branch>)
+      try {
+        return await doPush([targetBranch], true)
+      } catch (directErr: any) {
+        const directLower = `${directErr.stderr || ''} ${directErr.message || ''}`.toLowerCase()
+        if (directLower.includes('refspec') || directLower.includes('src refspec')) {
+          return await doPush([refspec], true)
+        }
+        throw directErr
+      }
     } catch (err: any) {
       const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
 
@@ -1400,15 +1433,20 @@ ${commonSecurity}`
         raw.includes('contains work that you do not have locally')
 
       if (isNonFastForward) {
+        onProgress?.('Uzak depodaki değişiklikler senkronize ediliyor...', 88)
         try {
           await this.exec(
             [...authArgs, 'pull', '--rebase', '--autostash', '--allow-unrelated-histories', remote, targetBranch],
-            projectPath
+            projectPath,
+            extraEnv,
+            undefined,
+            { timeoutMs: 60_000 }
           )
-          return await doPush([refspec], true)
+          onProgress?.("Yeniden GitHub'a gönderiliyor...", 92)
+          return await doPush([targetBranch], true)
         } catch (pullErr: any) {
           try {
-            await this.exec(['rebase', '--abort'], projectPath)
+            await this.exec(['rebase', '--abort'], projectPath, extraEnv)
           } catch {
             // ignore
           }
