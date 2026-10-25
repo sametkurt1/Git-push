@@ -50,6 +50,7 @@ function createWindow() {
     minHeight: 640,
     backgroundColor: '#0b0f17',
     title: 'GitHub Push Manager',
+    icon: path.join(__dirname, process.platform === 'win32' ? '../assets/icon.ico' : '../assets/icon.png'),
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
