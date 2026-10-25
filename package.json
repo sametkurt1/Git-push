@@ -6,9 +6,10 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build && electron-builder --win portable && node -e \"const fs=require('fs'),path=require('path');const rel='release';if(fs.existsSync(rel)){for(const f of fs.readdirSync(rel)){if(f.endsWith('.exe')&&!f.toLowerCase().includes('setup')&&!f.toLowerCase().includes('unins')){fs.copyFileSync(path.join(rel,f),path.join('.',f));}}fs.rmSync(rel,{recursive:true,force:true});}\"",
+    "compile": "tsc && vite build",
     "start": "electron .",
-    "dist": "npm run build && electron-builder --win portable",
+    "dist": "npm run build",
     "dist:dir": "npm run build && electron-builder --dir",
     "test": "npm run build && npm run test:unit && npm run test:ui",
     "test:unit": "node test/suite.js && node test/github.js",
