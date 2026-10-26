@@ -1500,16 +1500,25 @@ ${commonSecurity}`
       targetBranch = 'main'
     }
 
-    const authArgs = this.buildAuthArgs(authToken, username)
+    // Remote protokolü kontrolü (SSH vs HTTPS)
+    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteUrl = remoteUrlRes.stdout.trim()
+    const isSsh = remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')
+
+    const authArgs = isSsh ? [] : this.buildAuthArgs(authToken, username)
+    const extraEnv: Record<string, string> = {}
+    if (isSsh) {
+      extraEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
+    }
 
     onProgress?.('Uzak referanslar kontrol ediliyor...', 25)
 
-    // 1) Fetch işlemi ile önce nesneleri al
+    // 1) Fetch: Uzak dalı yerel izleme dalına indir
     try {
       await this.exec(
-        [...authArgs, 'fetch', '--quiet', remote, targetBranch],
+        [...authArgs, 'fetch', remote, `${targetBranch}:refs/remotes/${remote}/${targetBranch}`],
         projectPath,
-        undefined,
+        extraEnv,
         undefined,
         {
           timeoutMs: NETWORK_TIMEOUT_MS,
@@ -1522,36 +1531,43 @@ ${commonSecurity}`
           },
         }
       )
-    } catch (fetchErr: any) {
-      throw fetchErr
+    } catch {
+      // Fallback: Standart fetch
+      await this.exec(
+        [...authArgs, 'fetch', remote, targetBranch],
+        projectPath,
+        extraEnv,
+        undefined,
+        { timeoutMs: NETWORK_TIMEOUT_MS }
+      )
     }
 
-    onProgress?.('Uzak değişiklikler birleştiriliyor (git pull)...', 75)
+    onProgress?.('Uzak değişiklikler birleştiriliyor (git rebase)...', 75)
 
-    // 2) Pull işlemi:
-    // `--autostash`: Yerel uncommitted değişiklikler varsa stashe alır, işlem bitince geri yükler.
-    // `--rebase`: Değişiklikleri linear birleştirir (ayrı merge commit kirliliği yaratmaz).
-    const pullArgs = [
-      ...authArgs,
-      'pull',
-      '--autostash',
-      '--rebase',
-      remote,
-      targetBranch,
-    ]
+    // 2) Birleştirme (Rebase + Autostash):
+    // FETCH_HEAD'deki çoklu dal karmaşasını ve 'Cannot rebase onto multiple branches' hatasını
+    // önlemek için doğrudan hedeflenen izleme referansına (refs/remotes/<remote>/<targetBranch>) rebase edilir.
+    const trackingRef = `${remote}/${targetBranch}`
 
     try {
-      const { stdout, stderr } = await this.exec(pullArgs, projectPath, undefined, undefined, {
-        timeoutMs: NETWORK_TIMEOUT_MS,
-        onStderr: (line) => {
-          onProgress?.(line, 85)
-        },
-      })
+      const { stdout, stderr } = await this.exec(
+        ['rebase', '--autostash', trackingRef],
+        projectPath,
+        extraEnv,
+        undefined,
+        {
+          timeoutMs: NETWORK_TIMEOUT_MS,
+          onStderr: (line) => {
+            onProgress?.(line, 85)
+          },
+        }
+      )
 
       const combined = `${stdout}\n${stderr}`.trim()
       const isAlreadyUpToDate =
         combined.toLowerCase().includes('already up to date') ||
-        combined.toLowerCase().includes('already up-to-date')
+        combined.toLowerCase().includes('already up-to-date') ||
+        combined.toLowerCase().includes('is up to date')
 
       onProgress?.('Tamamlandı!', 100)
 
@@ -1570,10 +1586,13 @@ ${commonSecurity}`
       if (
         raw.includes('conflict') ||
         raw.includes('could not apply') ||
-        raw.includes('rebase in progress')
+        raw.includes('rebase in progress') ||
+        raw.includes('cannot autostash') ||
+        raw.includes('needs merge') ||
+        raw.includes('unmerged')
       ) {
         try {
-          await this.exec(['rebase', '--abort'], projectPath)
+          await this.exec(['rebase', '--abort'], projectPath, extraEnv)
         } catch {
           // ignore
         }
@@ -1794,6 +1813,25 @@ ${commonSecurity}`
           'Proje dosyalarınızın tamamı .gitignore içinde filtrelenmiş olabilir.',
           'Proje klasörünün boş olmadığından emin olun.',
           'Dosyalarınız commit edildikten sonra push işlemini tekrar deneyin.',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (
+      lower.includes('conflict') ||
+      lower.includes('cannot rebase onto multiple branches') ||
+      lower.includes('cannot autostash') ||
+      lower.includes('unmerged') ||
+      lower.includes('needs merge')
+    ) {
+      return {
+        title: 'Çakışma Tespit Edildi (Merge Conflict)',
+        message: 'Uzak depodaki değişiklikler ile yerel dosyalarınız arasında çakışma oluştu.',
+        suggestions: [
+          'Değişikliklerinizi korumak için terminalde `git stash` yapıp pull işlemini tekrarlayabilirsiniz.',
+          'Çakışan dosyaları VS Code veya editörünüzde açarak <<<<<<< ve >>>>>>> işaretli satırları düzenleyin.',
+          'İşlemi iptal etmek için terminalde `git rebase --abort` veya `git merge --abort` çalıştırabilirsiniz.',
         ],
         rawStderr: raw,
       }
