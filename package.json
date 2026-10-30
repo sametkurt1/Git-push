@@ -1,17 +1,17 @@
 {
   "name": "github-push-manager",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Modern GitHub Push Manager for Windows",
   "author": "GitHub Push Manager",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && electron-builder --win portable && node -e \"const fs=require('fs'),path=require('path');const rel='release';if(fs.existsSync(rel)){for(const f of fs.readdirSync(rel)){if(f.endsWith('.exe')&&!f.toLowerCase().includes('setup')&&!f.toLowerCase().includes('unins')){fs.copyFileSync(path.join(rel,f),path.join('.',f));}}fs.rmSync(rel,{recursive:true,force:true});}\"",
+    "build": "node scripts/package-portable.js",
+    "build:single": "npm run compile && electron-builder --win portable",
     "compile": "tsc && vite build",
     "start": "electron .",
     "dist": "npm run build",
-    "dist:dir": "npm run build && electron-builder --dir",
-    "test": "npm run build && npm run test:unit && npm run test:ui",
+    "test": "npm run compile && npm run test:unit && npm run test:ui",
     "test:unit": "node test/suite.js && node test/github.js",
     "test:ui": "node test/ui.js",
     "test:e2e": "node test/push.js",
@@ -23,19 +23,25 @@
     "directories": {
       "output": "release"
     },
+    "electronLanguages": [
+      "en-US",
+      "tr"
+    ],
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "!dist-electron/test-entry.cjs",
       "assets/**/*"
     ],
     "win": {
       "target": [
-        "portable"
+        "zip"
       ],
       "icon": "assets/icon.ico"
     },
     "portable": {
-      "artifactName": "${productName}.exe"
+      "artifactName": "${productName}.exe",
+      "unpackDirName": true
     }
   },
   "keywords": [],

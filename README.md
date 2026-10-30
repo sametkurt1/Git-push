@@ -110,13 +110,22 @@ Test kapsamı:
 > Testler **gerçek kaynak kodu** test eder (`dist-electron/test-entry.cjs` üzerinden).
 > Mantık testlere kopyalanmaz.
 
-### 5. Windows Yükleyicisi (.exe Kurulum Dosyası) Üretme
-Uygulamayı bilgisayarınıza bağımsız kurmak veya başka bir bilgisayara yüklemek için:
+### 5. Taşınabilir (Portable) Sürüm Üretme
+
+**Varsayılan Hızlı Taşınabilir Sürüm (Açılmış Klasör - Tavsiye Edilen):**
 ```bash
-npm run dist
+npm run build
 ```
-* Bu komut `release/` klasörü içerisine **Windows NSIS Yükleyici (`.exe`)** ve **Taşınabilir (Portable `.exe`)** dosyalarını otomatik üretir.
-* Çift tıklayarak doğrudan Windows'a kurabilir veya çalıştırabilirsiniz!
+* Bu komut `portable/GitHub Push Manager/` klasörünü ve `portable/*.zip` arşivini üretir.
+* Açılışta geçici klasöre dosya açma (decompress) yapmaz; doğrudan anında çalışır.
+* Kullanıcı `portable/GitHub Push Manager/GitHub Push Manager.exe` dosyasını istediği konumdan çift tıklayarak anında çalıştırabilir.
+
+**Tek Dosyalı Taşınabilir Sürüm (Single-file Portable .exe):**
+```bash
+npm run build:single
+```
+* Bu komut tek bir taşınabilir `.exe` üretir (`release/`).
+* **Önemli Not:** Bu varyant tasarımı gereği yavaştır (slow by design); her çalıştırmada yüzlerce megabaytlık Electron paketini geçici klasöre açar ve antivirüs taramasına takılır. Hızlı kullanım için `npm run build` ile üretilen klasör portable sürümü tercih edilmelidir.
 
 ---
 
