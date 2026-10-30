@@ -1,13 +1,14 @@
 import { app, safeStorage } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import { ActivityLog, AppSettings } from './types'
+import { ActivityLog, AppSettings, Project } from './types'
 
 const MAX_HISTORY = 200
 
 export class StoreService {
   private configPath: string
   private historyPath: string
+  private projectsCachePath: string
   private settings: AppSettings
   private history: ActivityLog[] = []
   private encryptionAvailable = false
@@ -16,6 +17,7 @@ export class StoreService {
     const userData = app.getPath('userData')
     this.configPath = path.join(userData, 'config.json')
     this.historyPath = path.join(userData, 'history.json')
+    this.projectsCachePath = path.join(userData, 'projects-cache.json')
 
     // safeStorage, app.whenReady() SONRASINDA kullanılabilir olur.
     // Bu yüzden sınıfı modül yüklenirken değil, whenReady içinde oluşturuyoruz.
@@ -183,5 +185,41 @@ export class StoreService {
   public clearHistory(): void {
     this.history = []
     this.writeAtomic(this.historyPath, JSON.stringify([], null, 2))
+  }
+
+  public getProjectsCache(): Project[] {
+    try {
+      if (fs.existsSync(this.projectsCachePath)) {
+        const raw = fs.readFileSync(this.projectsCachePath, 'utf8')
+        const data = JSON.parse(raw)
+        if (data && data.schemaVersion === 1 && Array.isArray(data.projects)) {
+          return data.projects
+        }
+      }
+    } catch (e) {
+      console.warn('Projeler önbelleği okunamadı:', e)
+    }
+    return []
+  }
+
+  public saveProjectsCache(projects: Project[]): boolean {
+    try {
+      if (!Array.isArray(projects)) return false
+      const sanitized = projects.map((p) => ({
+        ...p,
+        changedFiles: Array.isArray(p.changedFiles) ? p.changedFiles.slice(0, 100) : [],
+        error: undefined,
+      }))
+      const payload = {
+        schemaVersion: 1,
+        savedAt: Date.now(),
+        projects: sanitized,
+      }
+      this.writeAtomic(this.projectsCachePath, JSON.stringify(payload, null, 2))
+      return true
+    } catch (e) {
+      console.warn('Projeler önbelleği kaydedilemedi:', e)
+      return false
+    }
   }
 }

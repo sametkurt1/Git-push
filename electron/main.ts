@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, dialog, shell, Menu } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import { spawn, execFile } from 'child_process'
+import { logger } from './logger'
 import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { StoreService } from './storeService'
@@ -16,6 +17,33 @@ let githubService: GitHubService
 let projectScanner: ProjectScanner
 
 let currentUser: GitHubUser | null = null
+let userInitPromise: Promise<boolean> | null = null
+
+/** Mutex: Aynı repo üzerinde eşzamanlı çakışan Git işlemlerini sıralı işletir */
+const repoLocks = new Map<string, Promise<unknown>>()
+
+async function withRepoLock<T>(repoPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(repoPath).toLowerCase()
+  const prev = repoLocks.get(key) || Promise.resolve()
+  let resolveCurrent: () => void
+  const currentPromise = new Promise<void>((r) => {
+    resolveCurrent = r
+  })
+  const chained = prev.then(
+    () => currentPromise,
+    () => currentPromise
+  )
+  repoLocks.set(key, chained)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    resolveCurrent!()
+    if (repoLocks.get(key) === chained) {
+      repoLocks.delete(key)
+    }
+  }
+}
 
 /** Aynı proje için eşzamanlı push engeli */
 const activePushes = new Map<string, Promise<unknown>>()
@@ -25,11 +53,12 @@ const activePulls = new Map<string, Promise<unknown>>()
 const activeClones = new Map<string, Promise<unknown>>()
 
 // ==========================================
-// SINGLE INSTANCE
+// SINGLE INSTANCE (B8: İkinci örnek anında sonlandırılır)
 // ==========================================
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
   app.quit()
+  process.exit(0)
 } else {
   app.on('second-instance', () => {
     if (mainWindow) {
@@ -64,14 +93,15 @@ function createWindow() {
   Menu.setApplicationMenu(null)
   mainWindow.once('ready-to-show', () => mainWindow?.show())
 
-  // Renderer tarafı hata/console mesajlarını terminale yaz (hata ayıklama için)
+  // B9: Renderer tarafı hata/console mesajlarını log dosyasına ve terminale yaz
   mainWindow.webContents.on('console-message', (details) => {
-    const level = (details as any).level
+    const rawLevel = String((details as any).level || '').toLowerCase()
     const message = (details as any).message ?? String(details)
-    if (level >= 2) {
-      const line = (details as any).lineNumber
-      const sourceId = (details as any).sourceId
-      console.error(`[renderer] ${message}${sourceId ? ` (${sourceId}:${line})` : ''}`)
+    const line = (details as any).lineNumber
+    const sourceId = (details as any).sourceId
+    const isWarnOrErr = rawLevel.includes('warn') || rawLevel.includes('err') || (details as any).level >= 2
+    if (isWarnOrErr) {
+      logger.warn(`[renderer] ${message}${sourceId ? ` (${sourceId}:${line})` : ''}`)
     }
   })
 
@@ -181,6 +211,9 @@ async function initGitHubUser(): Promise<boolean> {
 // APP LIFECYCLE
 // ==========================================
 app.whenReady().then(async () => {
+  logger.init()
+  logger.mark('app_when_ready')
+
   // safeStorage hazır olduktan SONRA StoreService oluşturulur
   storeService = new StoreService()
   storeService.initializeEncryption()
@@ -194,8 +227,9 @@ app.whenReady().then(async () => {
   // Kayıtlı Git yolu geçersizse (elle bozulmuş olabilir) varsayılana dön
   repairGitPath()
 
-  // GitHub doğrulaması paralel yapılır - pencere hemen açılır
-  initGitHubUser().then((ok) => {
+  // B6: GitHub doğrulaması paralel yapılır; yarış durumu userInitPromise ile önlenir
+  userInitPromise = initGitHubUser()
+  userInitPromise.then((ok) => {
     mainWindow?.webContents.send('github:user-changed', ok ? currentUser : null)
   })
 
@@ -319,15 +353,17 @@ function registerIpcHandlers() {
 
   handle('git:clean-oversized-files', async (_event: Electron.IpcMainInvokeEvent, projectPath: string) => {
     if (!projectPath || !fs.existsSync(projectPath)) throw new Error('Proje klasörü bulunamadı.')
-    const res = await gitService.cleanOversizedFilesFromGit(projectPath)
-    storeService.addHistory({
-      projectName: path.basename(projectPath),
-      projectPath,
-      action: 'gitignore_created',
-      status: 'success',
-      details: '100 MB üzeri dosyalar Git indeksinden temizlendi ve .gitignore güncellendi.',
+    return await withRepoLock(projectPath, async () => {
+      const res = await gitService.cleanOversizedFilesFromGit(projectPath)
+      storeService.addHistory({
+        projectName: path.basename(projectPath),
+        projectPath,
+        action: 'gitignore_created',
+        status: 'success',
+        details: '100 MB üzeri dosyalar Git indeksinden temizlendi ve .gitignore güncellendi.',
+      })
+      return res
     })
-    return res
   })
 
   // ---- Push ----
@@ -494,10 +530,19 @@ function registerIpcHandlers() {
     return await githubService.checkRepoExistsCached(owner, repo, token)
   })
 
-  handle('github:get-current-user', async (_event: Electron.IpcMainInvokeEvent) => currentUser)
+  handle('github:get-current-user', async (_event: Electron.IpcMainInvokeEvent) => {
+    if (userInitPromise) {
+      await userInitPromise
+    }
+    return currentUser
+  })
 
   // ---- Store ----
   handle('store:get-settings', async (_event: Electron.IpcMainInvokeEvent) => storeService.getSettings())
+  handle('store:get-projects-cache', async (_event: Electron.IpcMainInvokeEvent) => storeService.getProjectsCache())
+  handle('store:save-projects-cache', async (_event: Electron.IpcMainInvokeEvent, projects: any) =>
+    storeService.saveProjectsCache(projects)
+  )
 
   handle('store:save-settings', async (_event: Electron.IpcMainInvokeEvent, newSettings: any) => {
     if (!newSettings || typeof newSettings !== 'object') {
@@ -585,14 +630,13 @@ async function openTerminalIn(targetPath: string): Promise<boolean> {
       const child = spawn('wt.exe', ['-d', targetPath], {
         detached: true,
         stdio: 'ignore',
-        windowsHide: true,
+        windowsHide: false,
       })
       let spawnFailed = false
       child.on('error', () => {
         spawnFailed = true
       })
       child.unref()
-      // Spawn hatası bir sonraki tick'te gelir; kısa bir gecikme ile kontrol et
       await new Promise((r) => setTimeout(r, 150))
       if (!spawnFailed) return true
     } catch {
@@ -600,12 +644,12 @@ async function openTerminalIn(targetPath: string): Promise<boolean> {
     }
   }
 
-  // 2) PowerShell
+  // 2) PowerShell (cmd start ile görünür pencerede açılır)
   try {
     const ps = spawn(
-      'powershell.exe',
-      ['-NoExit', '-Command', `Set-Location -LiteralPath ${quotePs(targetPath)}`],
-      { detached: true, stdio: 'ignore', windowsHide: true }
+      'cmd.exe',
+      ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', `Set-Location -LiteralPath ${quotePs(targetPath)}`],
+      { detached: true, stdio: 'ignore', windowsHide: false }
     )
     ps.unref()
     return true
@@ -655,13 +699,15 @@ async function runPush(
     }
   }
 
-  const task = performPush(event, projectPath, commitMessage)
-  activePushes.set(projectPath, task)
-  try {
-    return await task
-  } finally {
-    activePushes.delete(projectPath)
-  }
+  return await withRepoLock(projectPath, async () => {
+    const task = performPush(event, projectPath, commitMessage)
+    activePushes.set(projectPath, task)
+    try {
+      return await task
+    } finally {
+      activePushes.delete(projectPath)
+    }
+  })
 }
 
 async function performPush(
@@ -873,13 +919,15 @@ async function runPull(event: Electron.IpcMainInvokeEvent, projectPath: string) 
     }
   }
 
-  const task = performPull(event, projectPath)
-  activePulls.set(projectPath, task)
-  try {
-    return await task
-  } finally {
-    activePulls.delete(projectPath)
-  }
+  return await withRepoLock(projectPath, async () => {
+    const task = performPull(event, projectPath)
+    activePulls.set(projectPath, task)
+    try {
+      return await task
+    } finally {
+      activePulls.delete(projectPath)
+    }
+  })
 }
 
 async function performPull(event: Electron.IpcMainInvokeEvent, projectPath: string) {

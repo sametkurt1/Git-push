@@ -199,35 +199,44 @@ export default function App() {
     async function init() {
       setIsLoading(true)
       try {
-        // 1. Ayar ve geçmiş
-        const savedSettings = await window.electronAPI.getSettings()
+        // 1. Ayar, Git durumu, geçmiş ve önbellek paralel okunur
+        const [savedSettings, git, logs, cachedProjects] = await Promise.all([
+          window.electronAPI.getSettings(),
+          window.electronAPI.checkGitInstalled(),
+          window.electronAPI.getHistory(),
+          window.electronAPI.getProjectsCache().catch(() => []),
+        ])
         if (cancelled) return
-        setSettings({ ...DEFAULT_SETTINGS, ...savedSettings })
 
-        // 2. Git kurulumu
-        const git = await window.electronAPI.checkGitInstalled()
-        if (cancelled) return
+        setSettings({ ...DEFAULT_SETTINGS, ...savedSettings })
         setGitInfo(git)
         if (!git.installed) setIsNoGitOpen(true)
+        setHistoryLogs(logs)
 
-        // 3. GitHub token doğrulaması (hata halinde da uygulamayı engellemez)
+        if (savedSettings.lastScannedDir) {
+          setCurrentDir(savedSettings.lastScannedDir)
+        }
+
+        // P0-2: Önbellek varsa beklemeden anında kartları render et (<1s)
+        if (cachedProjects && cachedProjects.length > 0) {
+          setProjects(cachedProjects)
+          evaluateBehindProjects(cachedProjects)
+          setIsLoading(false)
+        }
+
+        // 2. GitHub token doğrulaması
         if (savedSettings.githubToken) {
           try {
             const user = await window.electronAPI.getCurrentUser()
-            if (user) setCurrentUser(user)
+            if (user && !cancelled) setCurrentUser(user)
           } catch {
-            // main process doğrulamayı kendisi yaptı; yoksay
+            // yoksay
           }
         }
 
-        const logs = await window.electronAPI.getHistory()
-        if (cancelled) return
-        setHistoryLogs(logs)
-
-        // 4. Son klasörü ve eklenen tekil projeleri tara (refreshRemote=false: açılış hızlı olsun)
+        // 3. Son klasörü ve eklenen tekil projeleri yerel tara (refreshRemote=false: açılış hızlı)
         const initialProjects: Project[] = []
         if (savedSettings.autoScanOnStartup && savedSettings.lastScannedDir) {
-          setCurrentDir(savedSettings.lastScannedDir)
           try {
             const scanned = await window.electronAPI.scanDirectory(
               savedSettings.lastScannedDir,
@@ -252,18 +261,23 @@ export default function App() {
             }
           }
         }
-        if (!cancelled) {
+        if (!cancelled && initialProjects.length > 0) {
           setProjects(initialProjects)
           evaluateBehindProjects(initialProjects)
+          window.electronAPI.saveProjectsCache(initialProjects).catch(() => {})
         }
 
-        // Açılışta hızlı lokal tarama sonrası arka planda sessizce uzak değişiklikleri kontrol et
+        // 4. Arka planda sessizce uzak değişiklikleri kontrol et
         if (!cancelled && savedSettings.autoScanOnStartup && savedSettings.lastScannedDir) {
           window.electronAPI
             .scanDirectory(savedSettings.lastScannedDir, true)
             .then((remoteUpdated) => {
               if (!cancelled && mountedRef.current) {
-                setProjects((prev) => mergeProjects(prev, remoteUpdated))
+                setProjects((prev) => {
+                  const merged = mergeProjects(prev, remoteUpdated)
+                  window.electronAPI.saveProjectsCache(merged).catch(() => {})
+                  return merged
+                })
                 evaluateBehindProjects(remoteUpdated)
               }
             })
@@ -422,7 +436,11 @@ export default function App() {
         }
       }
       if (!mountedRef.current) return
-      setProjects((prev) => mergeProjects(prev, scanned))
+      setProjects((prev) => {
+        const merged = mergeProjects(prev, scanned)
+        window.electronAPI.saveProjectsCache(merged).catch(() => {})
+        return merged
+      })
       evaluateBehindProjects(scanned)
       await reloadHistory()
     } catch (err: any) {
@@ -1213,9 +1231,19 @@ export default function App() {
 
 /**
  * Yenileme sonrası liste birleştirme: taranan sonuçlar yeni liste olur,
- * ama kaydedilmiş tek projeler kaybolmaz.
+ * ama kaydedilmiş tek projeler (customProjects) asla kaybolmaz (B3 çözümü).
  */
 function mergeProjects(previous: Project[], scanned: Project[]): Project[] {
-  if (scanned.length === 0 && previous.length > 0) return previous
-  return scanned
+  if (scanned.length === 0) return previous
+  const scannedMap = new Map<string, Project>()
+  for (const p of scanned) {
+    scannedMap.set(p.path.toLowerCase(), p)
+  }
+  const result: Project[] = [...scanned]
+  for (const p of previous) {
+    if (!scannedMap.has(p.path.toLowerCase())) {
+      result.push(p)
+    }
+  }
+  return result
 }

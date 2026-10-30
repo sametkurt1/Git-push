@@ -108,6 +108,8 @@ export interface ElectronAPI {
   saveSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>
   getHistory: () => Promise<ActivityLog[]>
   clearHistory: () => Promise<boolean>
+  getProjectsCache: () => Promise<Project[]>
+  saveProjectsCache: (projects: Project[]) => Promise<boolean>
   onPushProgress: (callback: (data: PushStepProgress & { projectPath: string }) => void) => () => void
   onPullProgress: (callback: (data: PullStepProgress & { projectPath: string }) => void) => () => void
   onCloneProgress: (callback: (data: CloneStepProgress & { targetDirectory: string }) => void) => () => void
@@ -162,6 +164,8 @@ const api: ElectronAPI = {
   saveSettings: (settings) => invoke('store:save-settings', settings),
   getHistory: () => invoke('store:get-history'),
   clearHistory: () => invoke('store:clear-history'),
+  getProjectsCache: () => invoke('store:get-projects-cache'),
+  saveProjectsCache: (projects: Project[]) => invoke('store:save-projects-cache', projects),
 
   createRelease: (options) => invoke('github:create-release', options),
   listReleases: (owner: string, repo: string) => invoke('github:list-releases', owner, repo),
