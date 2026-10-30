@@ -2,6 +2,7 @@ import { app, safeStorage } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import { ActivityLog, AppSettings, Project } from '../shared/types'
+import { fromPortablePath, toPortablePath, markTokenDecryptionFailed } from './portablePaths'
 
 const MAX_HISTORY = 200
 
@@ -12,6 +13,7 @@ export class StoreService {
   private settings: AppSettings
   private history: ActivityLog[] = []
   private encryptionAvailable = false
+  private preservedEncryptedToken?: string
 
   constructor() {
     const userData = app.getPath('userData')
@@ -75,10 +77,14 @@ export class StoreService {
         } catch (e) {
           console.error('Token çözülemedi, kullanıcıdan tekrar giriş istenecek:', e)
           token = ''
+          this.preservedEncryptedToken = data.encryptedToken
+          markTokenDecryptionFailed()
         }
       } else if (data.plainToken) {
         // Geriye dönük uyum: eski sürümlerden kalan düz metin token
         token = data.plainToken
+      } else if (data.encryptedToken && !this.encryptionAvailable) {
+        this.preservedEncryptedToken = data.encryptedToken
       }
 
       // encryptedToken / plainToken ASLA ayarlar nesnesine sızmamalı
@@ -86,11 +92,15 @@ export class StoreService {
       delete (sanitized as any).encryptedToken
       delete (sanitized as any).plainToken
 
+      const rawLastScanned = sanitized.lastScannedDir || ''
+      const rawCustom = Array.isArray(sanitized.customProjects) ? sanitized.customProjects : []
+
       return {
         ...this.getDefaultSettings(),
         ...sanitized,
         githubToken: token,
-        customProjects: Array.isArray(sanitized.customProjects) ? sanitized.customProjects : [],
+        lastScannedDir: fromPortablePath(rawLastScanned),
+        customProjects: rawCustom.map(fromPortablePath),
       }
     } catch (e) {
       console.error('Ayarlar okunamadı:', e)
@@ -111,6 +121,7 @@ export class StoreService {
           const encrypted = safeStorage.encryptString(this.settings.githubToken)
           dataToSave.encryptedToken = encrypted.toString('base64')
           delete dataToSave.plainToken
+          this.preservedEncryptedToken = undefined
         } else {
           // Son çare: DPAPI yoksa token saklanmaz (güvenlik > kalıcılık)
           console.warn('safeStorage kullanılamıyor - GitHub tokenı kaydedilmedi.')
@@ -118,9 +129,19 @@ export class StoreService {
           delete dataToSave.plainToken
           this.settings.githubToken = ''
         }
+      } else if (this.preservedEncryptedToken) {
+        // Başka bilgisayara taşındığında eski şifreli token korunur
+        dataToSave.encryptedToken = this.preservedEncryptedToken
       } else {
         delete dataToSave.encryptedToken
         delete dataToSave.plainToken
+      }
+
+      if (dataToSave.lastScannedDir) {
+        dataToSave.lastScannedDir = toPortablePath(dataToSave.lastScannedDir)
+      }
+      if (Array.isArray(dataToSave.customProjects)) {
+        dataToSave.customProjects = dataToSave.customProjects.map(toPortablePath)
       }
 
       this.writeAtomic(this.configPath, JSON.stringify(dataToSave, null, 2))
@@ -193,7 +214,10 @@ export class StoreService {
         const raw = fs.readFileSync(this.projectsCachePath, 'utf8')
         const data = JSON.parse(raw)
         if (data && data.schemaVersion === 1 && Array.isArray(data.projects)) {
-          return data.projects
+          return data.projects.map((p: Project) => ({
+            ...p,
+            path: fromPortablePath(p.path),
+          }))
         }
       }
     } catch (e) {
@@ -207,6 +231,7 @@ export class StoreService {
       if (!Array.isArray(projects)) return false
       const sanitized = projects.map((p) => ({
         ...p,
+        path: toPortablePath(p.path),
         changedFiles: Array.isArray(p.changedFiles) ? p.changedFiles.slice(0, 100) : [],
         error: undefined,
       }))

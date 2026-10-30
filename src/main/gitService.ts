@@ -1031,7 +1031,14 @@ export class GitService {
     // 1) GitHub CLI (gh auth token)
     try {
       const ghResult = await new Promise<string>((resolve, reject) => {
-        execFile('gh', ['auth', 'token'], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+        let ghEnv = process.env
+        try {
+          const { app } = require('electron')
+          if (app && app.getPath) {
+            ghEnv = { ...process.env, GH_CONFIG_DIR: path.join(app.getPath('userData'), 'gh') }
+          }
+        } catch {}
+        execFile('gh', ['auth', 'token'], { windowsHide: true, timeout: 5000, env: ghEnv }, (err, stdout) => {
           if (err || !stdout?.trim()) reject(err)
           else resolve(stdout.trim())
         })

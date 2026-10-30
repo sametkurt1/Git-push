@@ -111,6 +111,35 @@ export class ProjectScanner {
     const refreshRemote = options.refreshRemote !== false
     const name = path.basename(projectPath) || 'project'
     const cleanName = this.gitService.sanitizeRepoName(name)
+
+    if (!fs.existsSync(projectPath)) {
+      return {
+        path: projectPath,
+        name,
+        isGitRepo: false,
+        techStack: 'General',
+        gitBranch: null,
+        remoteUrl: null,
+        hasRemote: false,
+        githubOwner: currentUser?.login || null,
+        githubRepo: cleanName,
+        githubExists: null,
+        githubHtmlUrl: null,
+        githubMatchStatus: 'unknown',
+        changesCount: 0,
+        aheadCount: 0,
+        behindCount: 0,
+        hasUpstream: false,
+        status: 'error',
+        changedFiles: [],
+        lastCommit: null,
+        sensitiveFilesFound: [],
+        hasGitIgnore: false,
+        error: 'Klasör bulunamadı veya disk bağlı değil',
+        updatedAt: Date.now(),
+      }
+    }
+
     const isGit = this.gitService.isGitRepo(projectPath)
     const techStack = this.gitService.detectTechStack(projectPath)
     const hasGitIgnore = this.gitService.hasGitIgnore(projectPath)

@@ -9,4 +9,5 @@
 export { GitService, GITHUB_FILE_LIMIT_BYTES } from '../src/main/gitService'
 export { GitHubService } from '../src/main/githubService'
 export { ProjectScanner } from '../src/main/projectScanner'
+export { toPortablePath, fromPortablePath } from '../src/main/portablePaths'
 export * from '../src/shared/types'

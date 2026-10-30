@@ -112,20 +112,21 @@ Test kapsamı:
 
 ### 5. Taşınabilir (Portable) Sürüm Üretme
 
-**Varsayılan Hızlı Taşınabilir Sürüm (Açılmış Klasör - Tavsiye Edilen):**
 ```bash
 npm run build
 ```
-* Bu komut `portable/GitHub Push Manager/` klasörünü ve `portable/*.zip` arşivini üretir.
+* Bu komut `portable/GitHub Push Manager/` klasörünü ve `portable/GitHub-Push-Manager-<sürüm>-win.zip` arşivini üretir.
 * Açılışta geçici klasöre dosya açma (decompress) yapmaz; doğrudan anında çalışır.
 * Kullanıcı `portable/GitHub Push Manager/GitHub Push Manager.exe` dosyasını istediği konumdan çift tıklayarak anında çalıştırabilir.
 
-**Tek Dosyalı Taşınabilir Sürüm (Single-file Portable .exe):**
-```bash
-npm run build:single
-```
-* Bu komut tek bir taşınabilir `.exe` üretir (`release/`).
-* **Önemli Not:** Bu varyant tasarımı gereği yavaştır (slow by design); her çalıştırmada yüzlerce megabaytlık Electron paketini geçici klasöre açar ve antivirüs taramasına takılır. Hızlı kullanım için `npm run build` ile üretilen klasör portable sürümü tercih edilmelidir.
+---
+
+## 🧳 Taşıma (Tam Taşınabilirlik)
+
+* **Tüm Veriler Uygulama Klasöründe:** Uygulama klasörünü (`portable/GitHub Push Manager/`) istediğiniz klasöre, harici diske veya USB belleğe kopyalayabilirsiniz. Tüm ayarlar, geçmiş, önbellek ve loglar uygulamanın yanındaki `data/` klasöründe saklanır (`%APPDATA%` kirletilmez).
+* **Farklı Bilgisayara Taşıma:** GitHub token'ları Windows DPAPI ile güvenle şifrelenir. Uygulamayı farklı bir bilgisayara veya kullanıcıya taşıdığınızda önceki oturum düz metin olarak açılamaz; uygulama oturumu kapatır ve yeniden giriş yapmanızı ister (eski şifreli blob dosyada korunur).
+* **Log Dosyaları:** Uygulama logları `<uygulama-klasörü>/data/logs/main.log` içinde tutulur.
+* **Yazma Koruması Kalkanı (Fallback):** Uygulama salt okunur bir medyada (CD/DVD veya yetkisiz dizin) çalıştırılırsa çökmek yerine geçici olarak `%APPDATA%\GitHub Push Manager` yoluna düşer ve kullanıcıya bildirim gösterir.
 
 ---
 

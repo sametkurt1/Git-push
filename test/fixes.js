@@ -19,7 +19,7 @@ if (!fs.existsSync(ENTRY)) {
   process.exit(1)
 }
 
-const { GitService, GITHUB_FILE_LIMIT_BYTES } = require(ENTRY)
+const { GitService, GITHUB_FILE_LIMIT_BYTES, ProjectScanner, GitHubService, toPortablePath, fromPortablePath } = require(ENTRY)
 
 const FIXTURE_DIR = path.join(os.tmpdir(), `gpm-fixes-test-${process.pid}`)
 fs.rmSync(FIXTURE_DIR, { recursive: true, force: true })
@@ -205,6 +205,29 @@ async function runFixesTests() {
   // fetchRemote sadece mevcut branch'i fetch eder
   const fetchOk = await svc.fetchRemote(clientDir, 'origin', undefined, null, 'main')
   assert(fetchOk === true, 'fetchRemote tek branch için başarılı oldu')
+
+  // ---------------------------------------------------------------
+  section('TEST 6: Taşınabilir Yol Dönüşümleri (toPortablePath & fromPortablePath)')
+  const currentDrive = path.parse(process.execPath || process.cwd()).root // e.g. "C:\"
+  const testOnDrive = path.join(currentDrive, 'Projeler', 'DemoApp')
+  const portable = toPortablePath(testOnDrive)
+  assert(portable.startsWith('%APP_DRIVE%'), `Aynı sürücüdeki yol %APP_DRIVE% ile saklandı: ${portable}`)
+  const restored = fromPortablePath(portable)
+  assert(restored.toLowerCase() === testOnDrive.toLowerCase(), `Geri çözümlenen yol doğru: ${restored}`)
+
+  const otherDrivePath = 'Z:\\BaskaSurucu\\Repo'
+  const otherPortable = toPortablePath(otherDrivePath)
+  assert(otherPortable === otherDrivePath, 'Farklı sürücüdeki yol mutlak kaldı')
+
+  // ---------------------------------------------------------------
+  section('TEST 7: Var Olmayan Klasör Taraması (Erişilemiyor Durumu)')
+  const ghSvc = new GitHubService()
+  const scanner = new ProjectScanner(svc, ghSvc)
+  const missingPath = path.join(FIXTURE_DIR, 'olmayan_klasor_12345')
+  const missingProj = await scanner.scanSingleProject(missingPath, null, undefined, { refreshRemote: false })
+  assert(missingProj.status === 'error', 'Var olmayan klasör status=error oldu')
+  assert(missingProj.error && missingProj.error.includes('bulunamadı'), 'Açıklayıcı hata mesajı verildi')
+  assert(missingProj.name === 'olmayan_klasor_12345', 'Proje adı korundu')
 
   // ---------------------------------------------------------------
   console.log('\n====================================================')

@@ -80,6 +80,7 @@ const api: ElectronAPI = {
     invoke('git:clone-repo', cloneUrl, targetDirectory),
   listUserRepos: () => invoke('github:list-user-repos'),
   getDefaultProjectsDir: () => invoke('git:get-default-projects-dir'),
+  getStorageStatus: () => invoke('app:get-storage-status'),
 
   initAndCreateRepo: (options) => invoke('git:init-and-create-repo', options),
   connectRemote: (projectPath: string, remoteUrl: string, pushAfterConnect = true) =>

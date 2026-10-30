@@ -241,6 +241,12 @@ export interface ElectronAPI {
   ) => Promise<{ success: boolean; project?: Project; message?: string; error?: FormattedGitError }>
   listUserRepos: () => Promise<RemoteGitHubRepo[]>
   getDefaultProjectsDir: () => Promise<string>
+  getStorageStatus: () => Promise<{
+    isFallback: boolean
+    dataDir: string
+    legacyAppDataDir: string
+    tokenDecryptionFailed: boolean
+  }>
   initAndCreateRepo: (options: {
     projectPath: string
     repoName: string

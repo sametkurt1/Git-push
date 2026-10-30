@@ -2,12 +2,16 @@ import { app, BrowserWindow, ipcMain, dialog, shell, Menu } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import { spawn, execFile } from 'child_process'
+import { setupPortablePaths, getStorageStatus } from './portablePaths'
 import { logger } from './logger'
 import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { StoreService } from './storeService'
 import { ProjectScanner } from './projectScanner'
 import { GitHubUser, PushStepProgress, PullStepProgress, CloneStepProgress, TechStack, CreateReleaseOptions } from '../shared/types'
+
+// Portable paths kurulumu singleInstanceLock ve her şeyden önce çalışmalıdır
+setupPortablePaths()
 
 let mainWindow: BrowserWindow | null = null
 
@@ -401,13 +405,11 @@ function registerIpcHandlers() {
       return settings.lastScannedDir
     }
     const docs = app.getPath('documents')
-    const proj = path.join(docs, 'Projeler')
-    if (!fs.existsSync(proj)) {
-      try {
-        fs.mkdirSync(proj, { recursive: true })
-      } catch {}
-    }
-    return proj
+    return path.join(docs, 'Projeler')
+  })
+
+  handle('app:get-storage-status', async (_event: Electron.IpcMainInvokeEvent) => {
+    return getStorageStatus()
   })
 
   handle('github:list-user-repos', async (_event: Electron.IpcMainInvokeEvent) => {

@@ -200,13 +200,23 @@ export default function App() {
       setIsLoading(true)
       try {
         // 1. Ayar, Git durumu, geçmiş ve önbellek paralel okunur
-        const [savedSettings, git, logs, cachedProjects] = await Promise.all([
+        const [savedSettings, git, logs, cachedProjects, storageStatus] = await Promise.all([
           window.electronAPI.getSettings(),
           window.electronAPI.checkGitInstalled(),
           window.electronAPI.getHistory(),
           window.electronAPI.getProjectsCache().catch(() => []),
+          window.electronAPI.getStorageStatus().catch(() => null),
         ])
         if (cancelled) return
+
+        if (storageStatus) {
+          if (storageStatus.isFallback) {
+            showToast('info', 'Uygulama klasörü yazılamıyor; veriler geçici olarak AppData\'da tutuluyor')
+          }
+          if (storageStatus.tokenDecryptionFailed) {
+            showToast('info', 'Oturum bu bilgisayarda geçerli değil; yeniden giriş yapın')
+          }
+        }
 
         setSettings({ ...DEFAULT_SETTINGS, ...savedSettings })
         setGitInfo(git)
