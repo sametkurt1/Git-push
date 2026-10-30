@@ -76,19 +76,23 @@ export class ProjectScanner {
     const techStack = this.gitService.detectTechStack(projectPath)
     const hasGitIgnore = this.gitService.hasGitIgnore(projectPath)
 
-    // Git değilse hassas dosya taraması check-ignore gerektirmez (check-ignore git ister)
-    const sensitiveFiles = isGit
-      ? await this.gitService.scanSensitiveFiles(projectPath)
-      : await this.scanSensitiveFilesNonGit(projectPath)
-
     if (!isGit) {
+      const sensitiveFiles = await this.scanSensitiveFilesNonGit(projectPath)
       let githubExists: boolean | null = null
       let githubHtmlUrl: string | null = null
       if (currentUser && githubToken) {
-        const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
-        githubExists = check.exists
-        if (check.exists && check.htmlUrl) {
-          githubHtmlUrl = check.htmlUrl
+        if (refreshRemote) {
+          const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
+          githubExists = check.exists
+          if (check.exists && check.htmlUrl) {
+            githubHtmlUrl = check.htmlUrl
+          }
+        } else {
+          const cached = this.githubService.getRepoCache(currentUser.login, cleanName)
+          if (cached) {
+            githubExists = cached.exists
+            githubHtmlUrl = cached.htmlUrl || null
+          }
         }
       }
 
@@ -121,12 +125,22 @@ export class ProjectScanner {
       }
     }
 
-    const branch = await this.gitService.getBranch(projectPath)
-    const remoteInfo = await this.gitService.getRemoteInfo(projectPath)
-    const changedFiles = await this.gitService.getStatus(projectPath)
+    // 1) Tek komutta branch, hasCommits, ahead/behind (upstream varsa) ve changedFiles al
+    const statusV2 = await this.gitService.getStatusV2(projectPath)
+    const changedFiles = statusV2.files
+    const branch = statusV2.branch
+    let ahead = statusV2.ahead
+    let behind = statusV2.behind
+    let hasUpstream = statusV2.hasUpstream
 
-    // Uzak referansları tazele: Önce hafif `ls-remote` ile değişiklik olup olmadığını kontrol et,
-    // sadece değişiklik varsa (veya yerel izleme referansı yoksa) `git fetch` çalıştır.
+    // 2) Hızlı lokal okumalar (paralel)
+    const [remoteInfo, sensitiveFiles, lastCommit] = await Promise.all([
+      this.gitService.getRemoteInfo(projectPath),
+      this.gitService.scanSensitiveFiles(projectPath, changedFiles),
+      this.gitService.getLastCommit(projectPath),
+    ])
+
+    // Uzak referansları tazele: Yalnızca refreshRemote=true ise çalışır
     if (refreshRemote && remoteInfo.hasRemote) {
       await this.remoteSemaphore.run(async () => {
         const needsFetch = await this.gitService.hasRemoteUpdates(
@@ -140,10 +154,11 @@ export class ProjectScanner {
           await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login)
         }
       })
+      const ab = await this.gitService.getAheadBehind(projectPath, branch)
+      ahead = ab.ahead
+      behind = ab.behind
+      hasUpstream = ab.hasUpstream
     }
-
-    const { ahead, behind, hasUpstream } = await this.gitService.getAheadBehind(projectPath, branch)
-    const lastCommit = await this.gitService.getLastCommit(projectPath)
 
     let githubExists: boolean | null = null
     let githubHtmlUrl: string | null = null
@@ -156,26 +171,39 @@ export class ProjectScanner {
       const cleanRepo = this.gitService.sanitizeRepoName(remoteInfo.githubRepo)
 
       if (githubToken) {
-        const check = await this.githubService.checkRepoExistsCached(
-          remoteInfo.githubOwner,
-          cleanRepo,
-          githubToken
-        )
-        githubExists = check.exists
-        githubHtmlUrl =
-          check.htmlUrl || `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
-        if (check.isEmpty !== undefined) {
-          isRemoteEmpty = check.isEmpty
-        }
+        if (refreshRemote) {
+          const check = await this.githubService.checkRepoExistsCached(
+            remoteInfo.githubOwner,
+            cleanRepo,
+            githubToken
+          )
+          githubExists = check.exists
+          githubHtmlUrl =
+            check.htmlUrl || `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
+          if (check.isEmpty !== undefined) {
+            isRemoteEmpty = check.isEmpty
+          }
 
-        if (check.exists === true) {
-          githubMatchStatus = 'matched'
-        } else if (check.exists === false) {
-          githubMatchStatus = 'not_on_github'
+          if (check.exists === true) {
+            githubMatchStatus = 'matched'
+          } else if (check.exists === false) {
+            githubMatchStatus = 'not_on_github'
+          } else {
+            githubMatchStatus = 'unverified'
+            scanError = check.error
+          }
         } else {
-          // Ağ hatası / rate limit: "yok" demek DEĞİL, doğrulanamadı
-          githubMatchStatus = 'unverified'
-          scanError = check.error
+          // Offline / yerel tarama: Sadece bellek içi önbelleği kontrol et, asla ağ çağrısı yapma
+          const cached = this.githubService.getRepoCache(remoteInfo.githubOwner, cleanRepo)
+          if (cached) {
+            githubExists = cached.exists
+            githubHtmlUrl = cached.htmlUrl || `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
+            if (cached.isEmpty !== undefined) isRemoteEmpty = cached.isEmpty
+            githubMatchStatus = cached.exists === true ? 'matched' : cached.exists === false ? 'not_on_github' : 'unverified'
+          } else {
+            githubHtmlUrl = `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
+            githubMatchStatus = 'unverified'
+          }
         }
       } else {
         githubHtmlUrl = `https://github.com/${remoteInfo.githubOwner}/${cleanRepo}`
@@ -188,32 +216,54 @@ export class ProjectScanner {
         githubToken &&
         remoteInfo.githubOwner.toLowerCase() !== currentUser.login.toLowerCase()
       ) {
-        const userRepoCheck = await this.githubService.checkRepoExistsCached(
-          currentUser.login,
-          cleanName,
-          githubToken
-        )
-        if (userRepoCheck.exists === true) {
-          mismatchDetails = {
-            localRemote: `${remoteInfo.githubOwner}/${cleanRepo}`,
-            suggestedRepo: `${currentUser.login}/${cleanName}`,
+        if (refreshRemote) {
+          const userRepoCheck = await this.githubService.checkRepoExistsCached(
+            currentUser.login,
+            cleanName,
+            githubToken
+          )
+          if (userRepoCheck.exists === true) {
+            mismatchDetails = {
+              localRemote: `${remoteInfo.githubOwner}/${cleanRepo}`,
+              suggestedRepo: `${currentUser.login}/${cleanName}`,
+            }
+            githubMatchStatus = 'different_remote'
           }
-          githubMatchStatus = 'different_remote'
+        } else {
+          const cached = this.githubService.getRepoCache(currentUser.login, cleanName)
+          if (cached?.exists === true) {
+            mismatchDetails = {
+              localRemote: `${remoteInfo.githubOwner}/${cleanRepo}`,
+              suggestedRepo: `${currentUser.login}/${cleanName}`,
+            }
+            githubMatchStatus = 'different_remote'
+          }
         }
       }
     } else if (remoteInfo.hasRemote) {
-      // GitHub dışı remote (GitLab, Bitbucket, özel sunucu...)
       githubMatchStatus = 'different_remote'
     } else {
       githubMatchStatus = 'no_remote'
       if (currentUser && githubToken) {
-        const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
-        if (check.exists === true) {
-          githubExists = true
-          githubHtmlUrl = check.htmlUrl || `https://github.com/${currentUser.login}/${cleanName}`
-          mismatchDetails = {
-            localRemote: 'Yok',
-            suggestedRepo: `${currentUser.login}/${cleanName}`,
+        if (refreshRemote) {
+          const check = await this.githubService.checkRepoExistsCached(currentUser.login, cleanName, githubToken)
+          if (check.exists === true) {
+            githubExists = true
+            githubHtmlUrl = check.htmlUrl || `https://github.com/${currentUser.login}/${cleanName}`
+            mismatchDetails = {
+              localRemote: 'Yok',
+              suggestedRepo: `${currentUser.login}/${cleanName}`,
+            }
+          }
+        } else {
+          const cached = this.githubService.getRepoCache(currentUser.login, cleanName)
+          if (cached?.exists === true) {
+            githubExists = true
+            githubHtmlUrl = cached.htmlUrl || `https://github.com/${currentUser.login}/${cleanName}`
+            mismatchDetails = {
+              localRemote: 'Yok',
+              suggestedRepo: `${currentUser.login}/${cleanName}`,
+            }
           }
         }
       }
@@ -237,7 +287,7 @@ export class ProjectScanner {
       status = 'clean'
     }
 
-    const gitOversized = await this.gitService.checkOversizedFiles(projectPath, changedFiles)
+    const gitOversized = await this.gitService.checkOversizedFiles(projectPath, changedFiles, ahead > 0)
 
     return {
       path: projectPath,

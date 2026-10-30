@@ -7,7 +7,10 @@ import { ChangedFile, GitInstallInfo, IncomingCommit, LastCommit, TechStack } fr
 const SEP = '\x1f'
 
 /** GitHub'ın kesin dosya boyutu sınırı (bu boyutun üzerindeki dosyalar push'u reddettirir) */
-export const GITHUB_FILE_LIMIT_BYTES = 100 * 1024 * 1024
+export const GITHUB_FILE_LIMIT_BYTES =
+  Number(process.env.GPM_FILE_LIMIT_BYTES) > 0
+    ? Number(process.env.GPM_FILE_LIMIT_BYTES)
+    : 100 * 1024 * 1024
 
 /** Varsayılan git komutu zaman aşımı */
 const DEFAULT_TIMEOUT_MS = 60_000
@@ -74,6 +77,15 @@ export interface AheadBehindResult {
   hasUpstream: boolean
 }
 
+export interface StatusV2Result {
+  branch: string | null
+  hasCommits: boolean
+  ahead: number
+  behind: number
+  hasUpstream: boolean
+  files: ChangedFile[]
+}
+
 export class GitService {
   private gitPath: string = 'git'
 
@@ -123,6 +135,7 @@ export class GitService {
         // Hiçbir komut konsol kimlik sorusunda sıkışıp kalmasın
         GIT_TERMINAL_PROMPT: '0',
         GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new',
+        GIT_OPTIONAL_LOCKS: '0',
         ...extraEnv,
       }
       if (opts.interactive) {
@@ -410,6 +423,134 @@ export class GitService {
   }
 
   /**
+   * Git 2.11+ porcelain v2 durum ayrıştırması.
+   * Tek bir git komutu ile:
+   * - Aktif branch
+   * - Depoda commit var mı
+   * - Ahead / Behind sayıları ve Upstream durumu
+   * - Değiştirilmiş / takip edilmeyen dosyalar
+   * elde edilir (normalde 4-5 ayrı git sürecinin yaptığı iş).
+   */
+  public async getStatusV2(projectPath: string): Promise<StatusV2Result> {
+    try {
+      const { stdout } = await this.exec(
+        ['-c', 'core.quotePath=false', 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
+        projectPath
+      )
+      if (!stdout) {
+        return { branch: null, hasCommits: false, ahead: 0, behind: 0, hasUpstream: false, files: [] }
+      }
+
+      const raw = stdout.split('\0').filter((s) => s.length > 0)
+      let branch: string | null = null
+      let hasCommits = true
+      let ahead = 0
+      let behind = 0
+      let hasUpstream = false
+      const files: ChangedFile[] = []
+
+      for (let i = 0; i < raw.length; i++) {
+        const entry = raw[i]
+        if (!entry) continue
+
+        if (entry.startsWith('# branch.oid ')) {
+          const oid = entry.slice(13).trim()
+          if (oid === '(initial)') {
+            hasCommits = false
+          }
+        } else if (entry.startsWith('# branch.head ')) {
+          const head = entry.slice(14).trim()
+          branch = head === '(detached)' ? null : (head || null)
+        } else if (entry.startsWith('# branch.upstream ')) {
+          hasUpstream = true
+        } else if (entry.startsWith('# branch.ab ')) {
+          const match = entry.slice(12).trim().match(/\+(\d+)\s+-(\d+)/)
+          if (match) {
+            ahead = parseInt(match[1], 10) || 0
+            behind = parseInt(match[2], 10) || 0
+          }
+        } else if (entry.startsWith('? ')) {
+          const filePath = entry.slice(2)
+          files.push({
+            path: filePath,
+            status: '??',
+            staged: false,
+            isSensitive: this.isSensitivePath(filePath),
+          })
+        } else if (entry.startsWith('u ')) {
+          const parts = entry.split(' ')
+          const filePath = parts.slice(10).join(' ')
+          files.push({
+            path: filePath,
+            status: 'U',
+            staged: false,
+            isSensitive: this.isSensitivePath(filePath),
+          })
+        } else if (entry.startsWith('1 ')) {
+          const parts = entry.split(' ')
+          const xy = parts[1] || '..'
+          const filePath = parts.slice(8).join(' ')
+          const staged = xy[0] !== '.'
+          const code = staged ? xy[0] : xy[1]
+          let status: ChangedFile['status'] = 'M'
+          if (code === 'A') status = 'A'
+          else if (code === 'D') status = 'D'
+          else if (code === 'R') status = 'R'
+          else if (code === 'C') status = 'C'
+          files.push({
+            path: filePath,
+            status,
+            staged,
+            isSensitive: this.isSensitivePath(filePath),
+          })
+        } else if (entry.startsWith('2 ')) {
+          const parts = entry.split(' ')
+          const xy = parts[1] || '..'
+          const filePath = parts.slice(9).join(' ')
+          const origPath = raw[i + 1]
+          if (origPath !== undefined && !origPath.startsWith('#') && !origPath.startsWith('1 ') && !origPath.startsWith('2 ') && !origPath.startsWith('? ') && !origPath.startsWith('u ')) {
+            i++
+          }
+          const staged = xy[0] !== '.'
+          files.push({
+            path: filePath,
+            status: 'R',
+            staged,
+            isSensitive: this.isSensitivePath(filePath),
+          })
+        }
+      }
+
+      // Upstream yoksa ve commit varsa, ahead sayısını hesapla
+      if (!hasUpstream && hasCommits) {
+        try {
+          const { stdout: revOut } = await this.exec(
+            ['rev-list', '--count', 'HEAD', '--not', '--remotes'],
+            projectPath,
+            undefined,
+            undefined,
+            { timeoutMs: 5000 }
+          )
+          ahead = parseInt(revOut.trim(), 10) || 0
+        } catch {
+          ahead = 0
+        }
+      }
+
+      return {
+        branch,
+        hasCommits,
+        ahead,
+        behind,
+        hasUpstream,
+        files: files.slice(0, 1000),
+      }
+    } catch {
+      return { branch: null, hasCommits: false, ahead: 0, behind: 0, hasUpstream: false, files: [] }
+    }
+  }
+
+  /**
    * Current active branch. Detached HEAD veya commit yoksa null döner.
    */
   public async getBranch(projectPath: string): Promise<string | null> {
@@ -645,9 +786,13 @@ export class GitService {
    */
   public async checkOversizedFiles(
     projectPath: string,
-    knownChanges?: ChangedFile[]
+    knownChanges?: ChangedFile[],
+    hasUnpushedCommits?: boolean
   ): Promise<OversizedFile[]> {
     const oversized: Map<string, number> = new Map()
+    const limit = Number(process.env.GPM_FILE_LIMIT_BYTES) > 0
+      ? Number(process.env.GPM_FILE_LIMIT_BYTES)
+      : GITHUB_FILE_LIMIT_BYTES
 
     // 1) Çalışma alanındaki değiştirilmiş/takip edilmeyen dosyaları kontrol et
     const changes = knownChanges ?? (await this.getStatus(projectPath))
@@ -657,7 +802,7 @@ export class GitService {
       try {
         if (fs.existsSync(fullPath)) {
           const stat = fs.statSync(fullPath)
-          if (stat.isFile() && stat.size >= GITHUB_FILE_LIMIT_BYTES) {
+          if (stat.isFile() && stat.size >= limit) {
             oversized.set(change.path, stat.size)
           }
         }
@@ -667,7 +812,7 @@ export class GitService {
     }
 
     // 2) Eğer depoda unpushed commit varsa, bu commit'lerdeki 100MB+ nesneleri kontrol et
-    if (this.isGitRepo(projectPath)) {
+    if (this.isGitRepo(projectPath) && hasUnpushedCommits !== false) {
       try {
         const hasCommits = await this.hasAnyCommits(projectPath)
         if (hasCommits) {
@@ -701,7 +846,7 @@ export class GitService {
                 const parts = batchLines[i].split(/\s+/)
                 if (parts[0] === 'blob') {
                   const size = parseInt(parts[1], 10) || 0
-                  if (size >= GITHUB_FILE_LIMIT_BYTES) {
+                  if (size >= limit) {
                     const filePath = oidsWithPaths[i]?.path || parts[2]
                     oversized.set(filePath, size)
                   }
@@ -789,6 +934,14 @@ export class GitService {
         const branch = (await this.getBranch(projectPath)) || 'main'
         const authorFlags = await this.ensureAuthorConfig(projectPath)
 
+        // B1: Güvenlik - Herhangi bir işlem öncesi yedek ref oluştur (refs/gpm-backup/...)
+        try {
+          const backupRef = `refs/gpm-backup/${this.sanitizeRepoName(branch)}-${Date.now()}`
+          await this.exec(['update-ref', backupRef, 'HEAD'], projectPath)
+        } catch {
+          // ignore backup ref creation errors
+        }
+
         // Unpushed commit'lerde büyük blob var mı kontrol et
         let baseSha = ''
         try {
@@ -803,7 +956,17 @@ export class GitService {
           }
         }
 
+        let isAncestor = false
         if (baseSha) {
+          try {
+            await this.exec(['merge-base', '--is-ancestor', baseSha, 'HEAD'], projectPath)
+            isAncestor = true
+          } catch {
+            isAncestor = false
+          }
+        }
+
+        if (baseSha && isAncestor) {
           await this.exec(['reset', '--soft', baseSha], projectPath)
           await this.exec(
             ['rm', '-r', '--cached', '--ignore-unmatch', '--', 'node_modules', 'release', 'dist', 'dist-electron', ...oversized.map((f) => f.path)],
@@ -818,7 +981,8 @@ export class GitService {
             )
           }
         } else {
-          // Remote base yoksa: commit sayısını kontrol et
+          // Remote base yoksa veya base gerçek bir ata değilse:
+          // Geçmişi yok etmek yerine sadece indeksden çıkarıp .gitignore commit'i oluştur
           const { stdout: countOut } = await this.exec(['rev-list', '--count', 'HEAD'], projectPath).catch(() => ({
             stdout: '0',
             stderr: '',
@@ -1564,6 +1728,15 @@ ${commonSecurity}`
       )
 
       const combined = `${stdout}\n${stderr}`.trim()
+      if (
+        combined.toLowerCase().includes('applied autostash resulted in conflicts') ||
+        combined.toLowerCase().includes('conflicts in autostash') ||
+        combined.toLowerCase().includes('cannot autostash')
+      ) {
+        throw new Error(
+          'Autostash çakışması: Yerel saklanan değişiklikleriniz uzak güncellemelerle çakıştı. Terminali açarak çakışmaları çözün.'
+        )
+      }
       const isAlreadyUpToDate =
         combined.toLowerCase().includes('already up to date') ||
         combined.toLowerCase().includes('already up-to-date') ||

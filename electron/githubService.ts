@@ -553,6 +553,16 @@ export class GitHubService {
   private repoCache = new Map<string, { at: number; result: RepoCheckResult }>()
   private static readonly CACHE_TTL_MS = 60_000
 
+  public getRepoCache(owner: string, repo: string): RepoCheckResult | undefined {
+    const key = `${owner.toLowerCase()}/${this.sanitizeName(repo).toLowerCase()}`
+    const cached = this.repoCache.get(key)
+    const now = Date.now()
+    if (cached && now - cached.at < GitHubService.CACHE_TTL_MS) {
+      return cached.result
+    }
+    return undefined
+  }
+
   public async checkRepoExistsCached(
     owner: string,
     repo: string,
