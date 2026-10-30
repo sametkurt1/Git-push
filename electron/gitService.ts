@@ -599,7 +599,7 @@ export class GitService {
         projectPath,
         undefined,
         undefined,
-        { timeoutMs: 10000 }
+        { timeoutMs: 6000 }
       )
       const remoteSha = remoteOut.trim().split(/\s+/)[0] || ''
       if (!remoteSha) return false
@@ -611,23 +611,27 @@ export class GitService {
 
   /**
    * Uzak referansları tazeler (git fetch).
-   *
-   * "behind" sayısı yerel `origin/<branch>` referansına göre hesaplanır.
-   * Bu referans fetch edilmeden güncel değildir; bu yüzden tarama sırasında
-   * en iyi ihtimalle çağrılır. Hata durumunda sessizce yutulur (çevrimdışı
-   * çalışma veya özel SSH remote'ları için).
+   * Yalnızca mevcut aktif branch fetch edilir (+refs/heads/<b>:refs/remotes/origin/<b>).
    */
   public async fetchRemote(
     projectPath: string,
     remote: string = 'origin',
     authToken?: string,
-    username?: string | null
+    username?: string | null,
+    branch?: string | null
   ): Promise<boolean> {
     try {
+      const targetBranch = branch || (await this.getBranch(projectPath))
+      const refspec = targetBranch
+        ? `+refs/heads/${targetBranch}:refs/remotes/${remote}/${targetBranch}`
+        : `+refs/heads/*:refs/remotes/${remote}/*`
       const authArgs = this.buildAuthArgs(authToken, username)
       await this.exec(
-        [...authArgs, 'fetch', '--quiet', remote, '+refs/heads/*:refs/remotes/origin/*'],
-        projectPath
+        [...authArgs, 'fetch', '--quiet', remote, refspec],
+        projectPath,
+        undefined,
+        undefined,
+        { timeoutMs: 15_000 }
       )
       return true
     } catch {

@@ -52,8 +52,47 @@ class Semaphore {
   }
 }
 
+class CircuitBreaker {
+  private failures = 0
+  private maxFailures: number
+  private trippedAt = 0
+  private coolDownMs: number
+
+  constructor(maxFailures = 2, coolDownMs = 60_000) {
+    this.maxFailures = maxFailures
+    this.coolDownMs = coolDownMs
+  }
+
+  public isOpen(): boolean {
+    if (this.failures >= this.maxFailures) {
+      if (Date.now() - this.trippedAt < this.coolDownMs) {
+        return true
+      }
+      this.reset()
+    }
+    return false
+  }
+
+  public recordSuccess(): void {
+    this.failures = 0
+  }
+
+  public recordFailure(): void {
+    this.failures++
+    if (this.failures >= this.maxFailures) {
+      this.trippedAt = Date.now()
+    }
+  }
+
+  public reset(): void {
+    this.failures = 0
+    this.trippedAt = 0
+  }
+}
+
 export class ProjectScanner {
   private remoteSemaphore = new Semaphore(MAX_CONCURRENT_REMOTE_CHECKS)
+  private circuitBreaker = new CircuitBreaker(2, 60_000)
 
   constructor(
     private gitService: GitService,
@@ -140,18 +179,24 @@ export class ProjectScanner {
       this.gitService.getLastCommit(projectPath),
     ])
 
-    // Uzak referansları tazele: Yalnızca refreshRemote=true ise çalışır
-    if (refreshRemote && remoteInfo.hasRemote) {
+    // Uzak referansları tazele: Yalnızca refreshRemote=true ve devre kesici kapalıysa çalışır
+    const shouldRefreshRemote = refreshRemote && !this.circuitBreaker.isOpen()
+    if (shouldRefreshRemote && remoteInfo.hasRemote) {
       await this.remoteSemaphore.run(async () => {
-        const needsFetch = await this.gitService.hasRemoteUpdates(
-          projectPath,
-          'origin',
-          branch,
-          githubToken,
-          currentUser?.login
-        )
-        if (needsFetch) {
-          await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login)
+        try {
+          const needsFetch = await this.gitService.hasRemoteUpdates(
+            projectPath,
+            'origin',
+            branch,
+            githubToken,
+            currentUser?.login
+          )
+          if (needsFetch) {
+            await this.gitService.fetchRemote(projectPath, 'origin', githubToken, currentUser?.login, branch)
+          }
+          this.circuitBreaker.recordSuccess()
+        } catch {
+          this.circuitBreaker.recordFailure()
         }
       })
       const ab = await this.gitService.getAheadBehind(projectPath, branch)
@@ -171,7 +216,7 @@ export class ProjectScanner {
       const cleanRepo = this.gitService.sanitizeRepoName(remoteInfo.githubRepo)
 
       if (githubToken) {
-        if (refreshRemote) {
+        if (shouldRefreshRemote) {
           const check = await this.githubService.checkRepoExistsCached(
             remoteInfo.githubOwner,
             cleanRepo,
