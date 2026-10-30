@@ -48,6 +48,13 @@ if (!fs.existsSync(unpackedDir)) {
 console.log('[package-portable] Copying win-unpacked to portable/GitHub Push Manager...')
 copyDirRecursive(unpackedDir, targetAppDir)
 
+// Remove any installer artifacts from the unpacked output
+const elevateExe = path.join(targetAppDir, 'resources', 'elevate.exe')
+if (fs.existsSync(elevateExe)) {
+  fs.rmSync(elevateExe, { force: true })
+  console.log('[package-portable] Removed installer helper: elevate.exe')
+}
+
 // Move zip files to portable/
 const files = fs.readdirSync(releaseDir)
 for (const file of files) {

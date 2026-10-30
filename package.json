@@ -7,11 +7,9 @@
   "scripts": {
     "dev": "vite",
     "build": "node scripts/package-portable.js",
-    "build:single": "npm run compile && electron-builder --win portable",
     "compile": "tsc && vite build",
     "compile:test": "vite build --config vite.test.config.ts",
     "start": "electron .",
-    "dist": "npm run build",
     "test": "npm run compile && npm run test:unit && npm run test:ui",
     "test:unit": "npm run compile:test && node test/suite.js && node test/github.js && node test/fixes.js",
     "test:ui": "node test/ui.js",
@@ -38,11 +36,8 @@
       "target": [
         "zip"
       ],
-      "icon": "assets/icon.ico"
-    },
-    "portable": {
-      "artifactName": "${productName}.exe",
-      "unpackDirName": true
+      "icon": "assets/icon.ico",
+      "artifactName": "GitHub-Push-Manager-${version}-win.zip"
     }
   },
   "keywords": [],

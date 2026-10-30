@@ -8,6 +8,8 @@ dist-electron/
 # Electron Builder and Portable output
 release/
 portable/
+data/
+.dev-data/
 *.exe
 *.zip
 
