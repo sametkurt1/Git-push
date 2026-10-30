@@ -6,7 +6,7 @@
  * Burada mantık YOK - sadece modülleri dışa aktarırız ki testler kaynak kodu
  * doğrudan çalıştırsın (kopyalanmış/eski mantığı test etme hatasına düşmemek için).
  */
-export { GitService, GITHUB_FILE_LIMIT_BYTES } from '../electron/gitService'
-export { GitHubService } from '../electron/githubService'
-export { ProjectScanner } from '../electron/projectScanner'
-export * from '../electron/types'
+export { GitService, GITHUB_FILE_LIMIT_BYTES } from '../src/main/gitService'
+export { GitHubService } from '../src/main/githubService'
+export { ProjectScanner } from '../src/main/projectScanner'
+export * from '../src/shared/types'

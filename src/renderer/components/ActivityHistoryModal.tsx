@@ -15,7 +15,7 @@ import {
   GitBranch,
   Rocket,
 } from 'lucide-react'
-import { ActivityLog } from '../../electron/types'
+import { ActivityLog } from '../../shared/types'
 import { formatRelativeTime } from '../utils/formatters'
 
 interface ActivityHistoryModalProps {

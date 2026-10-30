@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react'
 import { X, Lock, Globe, Loader2, CheckCircle2, AlertTriangle, FileCode, ShieldCheck } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
-import { GitHubUser, Project, PushStepProgress } from '../../electron/types'
-import type { FormattedGitError } from '../../electron/preload'
+import { GitHubUser, Project, PushStepProgress } from '../../shared/types'
+import type { FormattedGitError } from '../../shared/types'
 
 interface CreateRepoModalProps {
   project: Project

@@ -1,7 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'child_process'
 import fs from 'fs'
 import path from 'path'
-import { ChangedFile, GitInstallInfo, IncomingCommit, LastCommit, TechStack } from './types'
+import { ChangedFile, GitInstallInfo, IncomingCommit, LastCommit, TechStack } from '../shared/types'
 
 /** Unit Separator - kullanılmayan güvenli ayırıcı (commit mesajlarında "|" olabilir) */
 const SEP = '\x1f'

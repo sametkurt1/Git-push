@@ -10,8 +10,8 @@ import {
   GitPullRequestArrow,
   GitBranch,
 } from 'lucide-react'
-import { Project, PullStepProgress, IncomingCommit } from '../../electron/types'
-import type { FormattedGitError } from '../../electron/preload'
+import { Project, PullStepProgress, IncomingCommit } from '../../shared/types'
+import type { FormattedGitError } from '../../shared/types'
 
 interface PullModalProps {
   project: Project

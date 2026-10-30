@@ -7,7 +7,7 @@ import { GitService } from './gitService'
 import { GitHubService } from './githubService'
 import { StoreService } from './storeService'
 import { ProjectScanner } from './projectScanner'
-import { GitHubUser, PushStepProgress, PullStepProgress, CloneStepProgress, TechStack, CreateReleaseOptions } from './types'
+import { GitHubUser, PushStepProgress, PullStepProgress, CloneStepProgress, TechStack, CreateReleaseOptions } from '../shared/types'
 
 let mainWindow: BrowserWindow | null = null
 

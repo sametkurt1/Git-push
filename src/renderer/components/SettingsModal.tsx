@@ -13,7 +13,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
-import { AppSettings, GitHubUser, GitInstallInfo } from '../../electron/types'
+import { AppSettings, GitHubUser, GitInstallInfo } from '../../shared/types'
 
 interface SettingsModalProps {
   isOpen: boolean

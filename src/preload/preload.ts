@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import {
+import type {
   ActivityLog,
   AppSettings,
   GitHubUser,
@@ -13,19 +13,28 @@ import {
   TechStack,
   CreateReleaseOptions,
   GitHubRelease,
-} from './types'
+  FormattedGitError,
+  IpcErrorShape,
+  ElectronAPI,
+} from '../shared/types'
 
-export interface FormattedGitError {
-  title: string
-  message: string
-  suggestions: string[]
-  rawStderr: string
-}
-
-export interface IpcErrorShape {
-  __ipcError: true
-  message: string
-  code?: number | string
+export type {
+  ActivityLog,
+  AppSettings,
+  GitHubUser,
+  GitInstallInfo,
+  Project,
+  PushStepProgress,
+  PullStepProgress,
+  CloneStepProgress,
+  IncomingCommit,
+  RemoteGitHubRepo,
+  TechStack,
+  CreateReleaseOptions,
+  GitHubRelease,
+  FormattedGitError,
+  IpcErrorShape,
+  ElectronAPI,
 }
 
 /** IPC katmanından gelen, sarmalayıcının normalize ettiği hata */
@@ -44,82 +53,6 @@ async function invoke<T>(channel: string, ...args: any[]): Promise<T> {
     throw new Error(result.message)
   }
   return result as T
-}
-
-export interface ElectronAPI {
-  checkGitInstalled: () => Promise<GitInstallInfo>
-  selectDirectory: () => Promise<string | null>
-  /** refreshRemote=false ile uzak referanslar yenilenmez (hızlı, lokal tarama) */
-  scanDirectory: (rootDir: string, refreshRemote?: boolean) => Promise<Project[]>
-  scanSingleProject: (projectPath: string, refreshRemote?: boolean) => Promise<Project>
-  openTerminal: (targetPath: string) => Promise<boolean>
-  openFolder: (targetPath: string) => Promise<boolean>
-  openExternal: (url: string) => Promise<boolean>
-  addEnvToGitIgnore: (projectPath: string) => Promise<boolean>
-  createGitIgnore: (projectPath: string, techStack: TechStack) => Promise<boolean>
-  cleanOversizedFiles: (projectPath: string) => Promise<{ success: boolean; message: string }>
-  pushProject: (
-    projectPath: string,
-    commitMessage: string
-  ) => Promise<{ success: boolean; error?: FormattedGitError; committed?: boolean }>
-  pullProject: (
-    projectPath: string
-  ) => Promise<{ success: boolean; message?: string; error?: FormattedGitError; rawOutput?: string }>
-  getIncomingCommits: (projectPath: string) => Promise<IncomingCommit[]>
-  cloneRepo: (
-    cloneUrl: string,
-    targetDirectory: string
-  ) => Promise<{ success: boolean; project?: Project; message?: string; error?: FormattedGitError }>
-  listUserRepos: () => Promise<RemoteGitHubRepo[]>
-  getDefaultProjectsDir: () => Promise<string>
-  initAndCreateRepo: (options: {
-    projectPath: string
-    repoName: string
-    description: string
-    isPrivate: boolean
-    createGitIgnore: boolean
-    techStack: TechStack
-    connectIfExists?: boolean
-  }) => Promise<{ success: boolean; repoUrl?: string; error?: FormattedGitError; rawMessage?: string }>
-  connectRemote: (
-    projectPath: string,
-    remoteUrl: string,
-    pushAfterConnect?: boolean
-  ) => Promise<{ success: boolean; error?: FormattedGitError }>
-  verifyToken: (token: string) => Promise<{ success: boolean; user?: GitHubUser; error?: string }>
-  detectSystemAccount: () => Promise<{ success: boolean; user?: GitHubUser; error?: string }>
-  startDeviceFlow: () => Promise<{
-    success: boolean
-    device_code?: string
-    user_code?: string
-    verification_uri?: string
-    interval?: number
-    expires_in?: number
-    error?: string
-  }>
-  pollDeviceFlow: (deviceCode: string) => Promise<{ status: string; user?: GitHubUser; error?: string }>
-  disconnectGitHub: () => Promise<boolean>
-  checkRepo: (
-    owner: string,
-    repo: string
-  ) => Promise<{ exists: boolean | null; htmlUrl?: string; cloneUrl?: string; isPrivate?: boolean; error?: string }>
-  getCurrentUser: () => Promise<GitHubUser | null>
-  getSettings: () => Promise<AppSettings>
-  saveSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>
-  getHistory: () => Promise<ActivityLog[]>
-  clearHistory: () => Promise<boolean>
-  getProjectsCache: () => Promise<Project[]>
-  saveProjectsCache: (projects: Project[]) => Promise<boolean>
-  onPushProgress: (callback: (data: PushStepProgress & { projectPath: string }) => void) => () => void
-  onPullProgress: (callback: (data: PullStepProgress & { projectPath: string }) => void) => () => void
-  onCloneProgress: (callback: (data: CloneStepProgress & { targetDirectory: string }) => void) => () => void
-  onUserChanged: (callback: (user: GitHubUser | null) => void) => () => void
-  createRelease: (
-    options: CreateReleaseOptions
-  ) => Promise<{ success: boolean; release?: GitHubRelease; error?: string }>
-  listReleases: (owner: string, repo: string) => Promise<GitHubRelease[]>
-  getTags: (projectPath: string) => Promise<string[]>
-  getRecentCommits: (projectPath: string, count?: number) => Promise<{ hash: string; message: string }[]>
 }
 
 const api: ElectronAPI = {

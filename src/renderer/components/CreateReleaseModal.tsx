@@ -16,7 +16,7 @@ import {
   Check,
   UploadCloud,
 } from 'lucide-react'
-import { Project, ReleaseType, GitHubRelease } from '../../electron/types'
+import { Project, ReleaseType, GitHubRelease } from '../../shared/types'
 
 interface CreateReleaseModalProps {
   project: Project

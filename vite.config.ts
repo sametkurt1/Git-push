@@ -12,7 +12,7 @@ export default defineConfig({
     tailwindcss(),
     electron([
       {
-        entry: 'electron/main.ts',
+        entry: 'src/main/main.ts',
         vite: {
           build: {
             outDir: 'dist-electron',
@@ -23,7 +23,7 @@ export default defineConfig({
         },
       },
       {
-        entry: 'electron/preload.ts',
+        entry: 'src/preload/preload.ts',
         onstart(options) {
           options.reload()
         },
@@ -33,25 +33,6 @@ export default defineConfig({
             rollupOptions: {
               external: ['electron'],
             },
-          },
-        },
-      },
-      // Test suite'inin gerçek GitService/ProjectScanner kodunu CJS olarak yüklemesi için
-      {
-        entry: 'test/entry.ts',
-        vite: {
-          build: {
-            outDir: 'dist-electron',
-            lib: {
-              entry: 'test/entry.ts',
-              formats: ['cjs'],
-              fileName: () => 'test-entry.cjs',
-            },
-            rollupOptions: {
-              external: ['electron'],
-            },
-            minify: false,
-            emptyOutDir: false,
           },
         },
       },

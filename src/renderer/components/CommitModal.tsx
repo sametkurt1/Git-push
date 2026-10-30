@@ -11,8 +11,8 @@ import {
   GitPullRequestArrow,
   CloudOff,
 } from 'lucide-react'
-import { Project, PushStepProgress } from '../../electron/types'
-import type { FormattedGitError } from '../../electron/preload'
+import { Project, PushStepProgress } from '../../shared/types'
+import type { FormattedGitError } from '../../shared/types'
 import { getStatusBadgeInfo } from '../utils/formatters'
 
 interface CommitModalProps {

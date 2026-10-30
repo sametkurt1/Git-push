@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { GitService } from './gitService'
 import { GitHubService } from './githubService'
-import { Project, GitHubUser } from './types'
+import { Project, GitHubUser } from '../shared/types'
 
 /** Tarama sırasında atlanacak ağır klasörler */
 const IGNORED_DIRS = new Set([

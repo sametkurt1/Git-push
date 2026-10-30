@@ -1,7 +1,7 @@
 import React from 'react'
 import { FolderOpen, Plus, RefreshCw, History, Settings, Search, GitBranch } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
-import { GitHubUser } from '../../electron/types'
+import { GitHubUser } from '../../shared/types'
 
 interface HeaderProps {
   user: GitHubUser | null

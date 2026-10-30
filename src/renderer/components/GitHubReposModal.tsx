@@ -16,7 +16,7 @@ import {
   FolderDown,
 } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
-import { Project, RemoteGitHubRepo, GitHubUser, CloneStepProgress } from '../../electron/types'
+import { Project, RemoteGitHubRepo, GitHubUser, CloneStepProgress } from '../../shared/types'
 import { formatRelativeTime, getTechStackColor } from '../utils/formatters'
 
 interface GitHubReposModalProps {

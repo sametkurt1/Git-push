@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import { ActivityLog, AppSettings, Project } from './types'
+import { ActivityLog, AppSettings, Project } from '../shared/types'
 
 const MAX_HISTORY = 200
 

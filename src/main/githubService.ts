@@ -1,4 +1,4 @@
-import { CreateReleaseOptions, GitHubRelease, GitHubUser, RemoteGitHubRepo } from './types'
+import { CreateReleaseOptions, GitHubRelease, GitHubUser, RemoteGitHubRepo } from '../shared/types'
 
 /**
  * GitHub Device Flow için OAuth App Client ID.

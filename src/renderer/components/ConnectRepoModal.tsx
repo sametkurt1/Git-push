@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { X, Link2, AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react'
-import { Project, GitHubUser } from '../../electron/types'
-import type { FormattedGitError } from '../../electron/preload'
+import { Project, GitHubUser } from '../../shared/types'
+import type { FormattedGitError } from '../../shared/types'
 
 interface ConnectRepoModalProps {
   project: Project

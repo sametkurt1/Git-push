@@ -9,10 +9,11 @@
     "build": "node scripts/package-portable.js",
     "build:single": "npm run compile && electron-builder --win portable",
     "compile": "tsc && vite build",
+    "compile:test": "vite build --config vite.test.config.ts",
     "start": "electron .",
     "dist": "npm run build",
     "test": "npm run compile && npm run test:unit && npm run test:ui",
-    "test:unit": "node test/suite.js && node test/github.js && node test/fixes.js",
+    "test:unit": "npm run compile:test && node test/suite.js && node test/github.js && node test/fixes.js",
     "test:ui": "node test/ui.js",
     "test:e2e": "node test/push.js",
     "preview": "vite preview"

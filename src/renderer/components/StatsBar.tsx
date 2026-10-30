@@ -8,7 +8,7 @@ import {
   GitPullRequestArrow,
   ArrowDownLeft,
 } from 'lucide-react'
-import { Project } from '../../electron/types'
+import { Project } from '../../shared/types'
 
 export type FilterType = 'all' | 'needs_push' | 'clean' | 'not_connected' | 'has_sensitive' | 'needs_pull'
 

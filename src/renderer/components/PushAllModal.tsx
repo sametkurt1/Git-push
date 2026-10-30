@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { UploadCloud, AlertTriangle, CheckCircle2, XCircle, Loader2, ArrowRight } from 'lucide-react'
-import { Project } from '../../electron/types'
+import { Project } from '../../shared/types'
 
 interface PushAllModalProps {
   projectsToPush: Project[]

@@ -18,7 +18,7 @@ import {
   HelpCircle,
 } from 'lucide-react'
 import { GithubIcon } from './GithubIcon'
-import { Project } from '../../electron/types'
+import { Project } from '../../shared/types'
 import { getTechStackColor } from '../utils/formatters'
 
 interface ProjectCardProps {

@@ -8,7 +8,7 @@ import {
   ActivityLog,
   PushStepProgress,
   PullStepProgress,
-} from '../electron/types'
+} from '../shared/types'
 import { Header } from './components/Header'
 import { StatsBar, FilterType } from './components/StatsBar'
 import { ProjectCard } from './components/ProjectCard'
