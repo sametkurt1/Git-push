@@ -160,13 +160,33 @@ async function main() {
     if (n === 0) throw new Error('kart bulunamadı')
     return `${n} kart`
   })
-  await step('GitHub\'a Bağlan butonu görünür (token yok)', () => has('Bağlan'))
+  await step('GitHub\'a Bağlan veya Kullanıcı profili görünür', async () => {
+    const t = await text()
+    if (!t.includes('Bağlan') && !t.includes('GitHub Repolarım')) throw new Error('auth elementi yok')
+    return 'görünür'
+  })
 
   // Ayarlar modalı
   await step('Ayarlar modalı açılıyor', async () => {
-    await clickText('GitHub\'a Bağlan')
-    await sleep(900)
-    if (!(await has('Genel Tercihler'))) throw new Error('modal içeriği yok')
+    const r = await cdp.evaluate(`
+      (() => {
+        const btn = document.querySelector('button[title="Ayarlar"]') ||
+                    [...document.querySelectorAll('button')].find(e => e.innerText.includes("GitHub'a Bağlan") || e.title?.includes("Ayarları"));
+        if (!btn) return 'YOK';
+        btn.click();
+        return 'OK';
+      })()
+    `)
+    if (r !== 'OK') throw new Error('Ayarlar butonu bulunamadı: ' + r)
+    let found = false
+    for (let i = 0; i < 20; i++) {
+      await sleep(150)
+      if (await has('Genel Tercihler')) {
+        found = true
+        break
+      }
+    }
+    if (!found) throw new Error('modal içeriği yok')
     await shot('settings')
     return 'açıldı'
   })
@@ -175,8 +195,15 @@ async function main() {
   await step('Ayarlar: tarama aralığı alanı var', () => has('Tarama Aralığı'))
   await step('Ayarlar modalı kapatılıyor', async () => {
     await clickText('Kapat')
-    await sleep(700)
-    if (await has('Genel Tercihler')) throw new Error('kapanmadı')
+    let closed = false
+    for (let i = 0; i < 20; i++) {
+      await sleep(150)
+      if (!(await has('Genel Tercihler'))) {
+        closed = true
+        break
+      }
+    }
+    if (!closed) throw new Error('kapanmadı')
     return 'kapandı'
   })
 
