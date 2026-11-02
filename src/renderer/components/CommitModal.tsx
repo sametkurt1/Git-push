@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   X,
   ArrowUpRight,
@@ -44,7 +44,18 @@ export const CommitModal: React.FC<CommitModalProps> = ({
   // Modal her açıldığında sıfırlanır. `project` referansı her taramada değiştiği
   // için yalnızca yol ve açık/kapalı durumuna bağlıdır.
   const projectPath = project.path
+  const closeTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
+    clearCloseTimer()
     if (!isOpen) return
     setCommitMessage(`Update ${project.name}`)
     setIgnoreWarningBypassed(false)
@@ -52,12 +63,22 @@ export const CommitModal: React.FC<CommitModalProps> = ({
     setPushResult(null)
     setShowRawError(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, projectPath])
+  }, [isOpen, projectPath, clearCloseTimer])
+
+  // Modal kapanırken başka projenin modalını kapatan zamanlayıcı kalmasın.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearCloseTimer()
+    }
+  }, [clearCloseTimer])
 
   const handleClose = useCallback(() => {
     if (isPushing) return
+    clearCloseTimer()
     onClose()
-  }, [isPushing, onClose])
+  }, [isPushing, onClose, clearCloseTimer])
 
   // ESC ile kapatma
   useEffect(() => {
@@ -81,11 +102,17 @@ export const CommitModal: React.FC<CommitModalProps> = ({
     setPushResult(null)
     try {
       const result = await onPush(project.path, commitMessage.trim())
+      if (!mountedRef.current) return
       setPushResult(result)
       if (result.success) {
-        window.setTimeout(() => onClose(), 1800)
+        clearCloseTimer()
+        closeTimerRef.current = window.setTimeout(() => {
+          closeTimerRef.current = null
+          onClose()
+        }, 1800)
       }
     } catch (err: any) {
+      if (!mountedRef.current) return
       setPushResult({
         success: false,
         error: {
@@ -96,7 +123,7 @@ export const CommitModal: React.FC<CommitModalProps> = ({
         },
       })
     } finally {
-      setIsPushing(false)
+      if (mountedRef.current) setIsPushing(false)
     }
   }
 

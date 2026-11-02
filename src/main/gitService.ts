@@ -564,6 +564,242 @@ export class GitService {
   }
 
   /**
+   * Devam eden çok adımlı bir Git işlemi var mı?
+   * Rebase/merge sürerken yeni pull/push başlatmak veri kaybına veya
+   * anlaşılmaz "already a rebase-merge directory" hatalarına yol açar.
+   */
+  public async getInProgressOperation(
+    projectPath: string
+  ): Promise<'rebase' | 'merge' | 'cherry-pick' | 'revert' | null> {
+    const gitPath = async (name: string): Promise<string> => {
+      try {
+        const { stdout } = await this.exec(['rev-parse', '--git-path', name], projectPath, undefined, undefined, {
+          timeoutMs: 5000,
+        })
+        return stdout.trim()
+      } catch {
+        return ''
+      }
+    }
+
+    const exists = async (name: string): Promise<boolean> => {
+      const relative = await gitPath(name)
+      if (!relative) return false
+      try {
+        return fs.existsSync(path.resolve(projectPath, relative))
+      } catch {
+        return false
+      }
+    }
+
+    if (await exists('rebase-merge')) return 'rebase'
+    if (await exists('rebase-apply')) return 'rebase'
+    if (await exists('MERGE_HEAD')) return 'merge'
+    if (await exists('CHERRY_PICK_HEAD')) return 'cherry-pick'
+    if (await exists('REVERT_HEAD')) return 'revert'
+    if (await exists('sequencer/todo')) return 'cherry-pick'
+    return null
+  }
+
+  /**
+   * Çözülmemiş (unmerged) dosya var mı?
+   * Push sırasında `git add .` çalıştırmadan ÖNCE kontrol edilir; aksi halde
+   * çakışma işaretleri (<<<<<<<) commit edilebilir.
+   */
+  public async hasUnmergedFiles(projectPath: string): Promise<boolean> {
+    try {
+      const { stdout } = await this.exec(
+        ['ls-files', '--unmerged', '-z'],
+        projectPath,
+        undefined,
+        undefined,
+        { timeoutMs: 5000 }
+      )
+      return stdout.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Pull/push başlamadan önce engelleyici bir durum (yarım kalmış işlem veya
+   * çözülmemiş çakışma) varsa kullanıcıya gösterilecek mesajı döndürür.
+   * `main.ts` push sırasında `git add .` çalıştırmadan ÖNCE bunu çağırır.
+   */
+  public async getSyncBlockReason(
+    projectPath: string,
+    action: 'push' | 'pull'
+  ): Promise<string | null> {
+    const op = await this.getInProgressOperation(projectPath)
+    if (op) return this.inProgressOperationMessage(op)
+
+    if (await this.hasUnmergedFiles(projectPath)) {
+      return action === 'push'
+        ? 'Projede çözülmemiş çakışmalar (unmerged files) var. Push etmeden önce çakışmaları çözüp commit edin.'
+        : 'Projede çözülmemiş çakışmalar (unmerged files) var. Pull işleminden önce çakışmaları çözüp commit edin veya `git rebase --abort` çalıştırın.'
+    }
+
+    return null
+  }
+
+  /** Devam eden işlem için kullanıcıya gösterilecek açıklama */
+  private inProgressOperationMessage(
+    op: 'rebase' | 'merge' | 'cherry-pick' | 'revert'
+  ): string {
+    const label =
+      op === 'rebase'
+        ? 'rebase'
+        : op === 'merge'
+          ? 'merge'
+          : op === 'cherry-pick'
+            ? 'cherry-pick'
+            : 'revert'
+    return (
+      `Projede devam eden bir ${label} işlemi var. Veri kaybını önlemek için işlem durduruldu. ` +
+      'Lütfen önce terminalde bu işlemi tamamlayın veya `git rebase --abort` / `git merge --abort` ile iptal edin.'
+    )
+  }
+
+  /**
+   * Yerel dalın upstream bilgisini döndürür (remote adı + dal adı).
+   * `origin` dışındaki remote'lar da raporlanır; çağıran taraf hangisini
+   * kullanacağına karar verir.
+   */
+  private async getUpstreamInfo(
+    projectPath: string,
+    branch: string
+  ): Promise<{ remote: string; branch: string } | null> {
+    try {
+      const { stdout } = await this.exec(
+        ['for-each-ref', `--format=%(upstream:remotename)${SEP}%(upstream:lstrip=3)`, `refs/heads/${branch}`],
+        projectPath,
+        undefined,
+        undefined,
+        { timeoutMs: 5000 }
+      )
+      const line = stdout.split(/\r?\n/).find((entry) => entry.includes(SEP)) || ''
+      const [remote, upstreamBranch] = line.split(SEP)
+      if (remote?.trim() && upstreamBranch?.trim()) {
+        return { remote: remote.trim(), branch: upstreamBranch.trim() }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Uzak deponun varsayılan dalını (HEAD symbolic ref) bulur.
+   * HEAD yoksa mevcut dallardan main/master/ilk dal seçilir.
+   * Uzak depo boşsa null döner.
+   */
+  private async getRemoteDefaultBranch(
+    projectPath: string,
+    remote: string,
+    authArgs: string[],
+    extraEnv?: Record<string, string>
+  ): Promise<string | null> {
+    let stdout = ''
+    try {
+      const result = await this.exec(
+        [...authArgs, 'ls-remote', '--symref', remote, 'HEAD'],
+        projectPath,
+        extraEnv,
+        undefined,
+        { timeoutMs: 15_000 }
+      )
+      stdout = result.stdout
+    } catch {
+      // --symref desteklenmeyen/boş remote: dalları ayrıca listeleyeceğiz.
+      stdout = ''
+    }
+
+    const symref = stdout.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD/m)
+    if (symref?.[1]) return symref[1]
+
+    const { stdout: headsOut } = await this.exec(
+      [...authArgs, 'ls-remote', '--heads', remote],
+      projectPath,
+      extraEnv,
+      undefined,
+      { timeoutMs: 15_000 }
+    )
+
+    const branches = headsOut
+      .split(/\r?\n/)
+      .map((line) => line.split(/\s+/)[1] || '')
+      .filter((ref) => ref.startsWith('refs/heads/'))
+      .map((ref) => ref.slice('refs/heads/'.length))
+      .filter(Boolean)
+
+    if (branches.length === 0) return null
+    if (branches.includes('main')) return 'main'
+    if (branches.includes('master')) return 'master'
+    return branches[0]
+  }
+
+  /** Fetch hatası gerçekten "uzak dal yok" anlamına mı geliyor? */
+  private isMissingRemoteRefError(err: any): boolean {
+    const raw = `${err?.stderr || ''}\n${err?.message || ''}`.toLowerCase()
+    return (
+      raw.includes("couldn't find remote ref") ||
+      raw.includes('could not find remote ref') ||
+      raw.includes('remote ref does not exist') ||
+      (raw.includes('remote branch') && raw.includes('not found'))
+    )
+  }
+
+  /**
+   * İstenen dalı force-prefix ile fetch eder. Dal uzakta yoksa uzak deponun
+   * varsayılan dalına düşer. Uzak depo tamamen boşsa branch=null döner.
+   */
+  private async resolveAndFetchRemoteBranch(
+    projectPath: string,
+    remote: string,
+    preferredBranch: string,
+    authArgs: string[],
+    extraEnv?: Record<string, string>,
+    onStderr?: (line: string) => void,
+    timeoutMs: number = NETWORK_TIMEOUT_MS
+  ): Promise<{ branch: string | null; usedFallback: boolean }> {
+    const fetchBranch = async (branchName: string) => {
+      await this.exec(
+        [
+          ...authArgs,
+          'fetch',
+          remote,
+          `+refs/heads/${branchName}:refs/remotes/${remote}/${branchName}`,
+        ],
+        projectPath,
+        extraEnv,
+        undefined,
+        { timeoutMs, onStderr }
+      )
+    }
+
+    try {
+      await fetchBranch(preferredBranch)
+      return { branch: preferredBranch, usedFallback: false }
+    } catch (err: any) {
+      if (!this.isMissingRemoteRefError(err)) throw err
+
+      let defaultBranch: string | null
+      try {
+        defaultBranch = await this.getRemoteDefaultBranch(projectPath, remote, authArgs, extraEnv)
+      } catch {
+        // Ağ/kimlik hatası: asıl fetch hatasını koru.
+        throw err
+      }
+
+      if (!defaultBranch) return { branch: null, usedFallback: false }
+      if (defaultBranch === preferredBranch) throw err
+
+      await fetchBranch(defaultBranch)
+      return { branch: defaultBranch, usedFallback: true }
+    }
+  }
+
+  /**
    * Uzak depoda yerel izleme referansına göre değişiklik olup olmadığını
    * ağır `git fetch` çalıştırmadan `git ls-remote` ile hızlıca kontrol eder.
    */
@@ -575,8 +811,13 @@ export class GitService {
     username?: string | null
   ): Promise<boolean> {
     try {
-      const targetBranch = branch || (await this.getBranch(projectPath))
-      if (!targetBranch) return false
+      const localBranch = branch || (await this.getBranch(projectPath))
+      if (!localBranch) return false
+
+      // Yerel dal farklı adlı bir uzak dalı takip ediyorsa doğru ref karşılaştırılır.
+      const upstream = await this.getUpstreamInfo(projectPath, localBranch)
+      const targetBranch =
+        upstream && upstream.remote === remote ? upstream.branch : localBranch
 
       let localTrackingSha = ''
       try {
@@ -621,11 +862,28 @@ export class GitService {
     branch?: string | null
   ): Promise<boolean> {
     try {
-      const targetBranch = branch || (await this.getBranch(projectPath))
-      const refspec = targetBranch
-        ? `+refs/heads/${targetBranch}:refs/remotes/${remote}/${targetBranch}`
-        : `+refs/heads/*:refs/remotes/${remote}/*`
+      const requestedBranch = branch || (await this.getBranch(projectPath))
+      if (!requestedBranch) {
+        const authArgs = this.buildAuthArgs(authToken, username)
+        await this.exec(
+          [...authArgs, 'fetch', '--quiet', remote, `+refs/heads/*:refs/remotes/${remote}/*`],
+          projectPath,
+          undefined,
+          undefined,
+          { timeoutMs: 15_000 }
+        )
+        return true
+      }
+
+      // Yerel dal farklı adlı bir uzak dalı takip ediyorsa (main -> origin/master)
+      // yanlış ref'i fetch etmemek için upstream hedefi kullanılır.
+      const upstream = await this.getUpstreamInfo(projectPath, requestedBranch)
+      const targetBranch =
+        upstream && upstream.remote === remote ? upstream.branch : requestedBranch
+      const refspec = `+refs/heads/${targetBranch}:refs/remotes/${remote}/${targetBranch}`
       const authArgs = this.buildAuthArgs(authToken, username)
+      // + prefix kritik: uzak geçmiş force-push ile yeniden yazıldıysa
+      // (non-fast-forward) fetch'in reddedilmemesi gerekir.
       await this.exec(
         [...authArgs, 'fetch', '--quiet', remote, refspec],
         projectPath,
@@ -1511,11 +1769,16 @@ ${commonSecurity}`
   public async push(
     projectPath: string,
     remote: string = 'origin',
-    branch: string = 'main',
+    /** Geriye dönük API uyumluluğu; push her zaman checked-out dalı kullanır. */
+    _branch: string = 'main',
     authToken?: string,
     username?: string | null,
     onProgress?: (message: string, percent?: number) => void
   ): Promise<string> {
+    if (!this.isGitRepo(projectPath)) {
+      throw new Error('Proje klasörü geçerli bir Git deposu değil.')
+    }
+
     // 1) Remote var mı?
     const remotes = await this.exec(['remote'], projectPath).catch(() => ({ stdout: '', stderr: '' }))
     const remoteNames = remotes.stdout.split(/\r?\n/).map((r) => r.trim()).filter(Boolean)
@@ -1537,10 +1800,24 @@ ${commonSecurity}`
         'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
       )
     }
-    const targetBranch = currentBranch || branch
+    const localBranch = currentBranch
+
+    // Yarım kalmış rebase/merge veya çözülmemiş çakışma varsa push etme.
+    const syncBlockReason = await this.getSyncBlockReason(projectPath, 'push')
+    if (syncBlockReason) throw new Error(syncBlockReason)
+
+    // Dalın upstream'i varsa uzakta AYNI ada değil, upstream'in dalına pushla.
+    // Örn. yerel `main` -> `origin/master` takip ediyorsa master güncellenir.
+    const upstream = await this.getUpstreamInfo(projectPath, localBranch)
+    let targetRemoteBranch =
+      upstream && upstream.remote === remote ? upstream.branch : localBranch
+    const buildRefspec = () => `${localBranch}:refs/heads/${targetRemoteBranch}`
 
     // Remote URL'ini tespit et (SSH vs HTTPS)
-    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({
+      stdout: '',
+      stderr: '',
+    }))
     const remoteUrl = remoteUrlRes.stdout.trim()
     const isSsh = remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')
 
@@ -1550,12 +1827,8 @@ ${commonSecurity}`
       extraEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
     }
 
-    const refspec = `${targetBranch}:refs/heads/${targetBranch}`
-
-    const doPush = async (args: string[], setUpstream: boolean) => {
-      const pushArgs = [...authArgs, 'push']
-      if (setUpstream) pushArgs.push('-u')
-      pushArgs.push(remote, ...args)
+    const doPush = async (pushRefspec: string) => {
+      const pushArgs = [...authArgs, 'push', '-u', remote, pushRefspec]
       const { stdout } = await this.exec(pushArgs, projectPath, extraEnv, undefined, {
         timeoutMs: NETWORK_TIMEOUT_MS,
         onStderr: (line) => {
@@ -1587,16 +1860,7 @@ ${commonSecurity}`
     }
 
     try {
-      // 1) Standart branch adı ile pushla (eski kararlı sürümlerdeki gibi: git push -u origin <branch>)
-      try {
-        return await doPush([targetBranch], true)
-      } catch (directErr: any) {
-        const directLower = `${directErr.stderr || ''} ${directErr.message || ''}`.toLowerCase()
-        if (directLower.includes('refspec') || directLower.includes('src refspec')) {
-          return await doPush([refspec], true)
-        }
-        throw directErr
-      }
+      return await doPush(buildRefspec())
     } catch (err: any) {
       const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
 
@@ -1607,40 +1871,23 @@ ${commonSecurity}`
         raw.includes('updates were rejected') ||
         raw.includes('contains work that you do not have locally')
 
-      if (isNonFastForward) {
-        onProgress?.('Uzak depodaki değişiklikler senkronize ediliyor...', 88)
-        try {
-          await this.exec(
-            [...authArgs, 'pull', '--rebase', '--autostash', '--allow-unrelated-histories', remote, targetBranch],
-            projectPath,
-            extraEnv,
-            undefined,
-            { timeoutMs: 60_000 }
-          )
-          onProgress?.("Yeniden GitHub'a gönderiliyor...", 92)
-          return await doPush([targetBranch], true)
-        } catch (pullErr: any) {
-          try {
-            await this.exec(['rebase', '--abort'], projectPath, extraEnv)
-          } catch {
-            // ignore
-          }
-          const pullRaw = `${pullErr.stderr || ''}\n${pullErr.message || ''}`.toLowerCase()
-          if (pullRaw.includes('could not resolve host') || pullRaw.includes('failed to connect')) {
-            throw pullErr
-          }
-          // Rebase çakışma yüzünden başarısız olduysa ORIJINAL push hatasını göster
-          const conflict = new Error(
-            `Yerel değişiklikler ile GitHub'daki değişiklikler çakışıyor. ` +
-              `Terminali açıp \`git pull --rebase\` komutunu çalıştırarak çakışmaları çözün.`
-          )
-          ;(conflict as any).stderr = err.stderr
-          ;(conflict as any).stdout = err.stdout
-          throw conflict
-        }
+      if (!isNonFastForward) throw err
+
+      onProgress?.('Uzak depodaki değişiklikler senkronize ediliyor...', 88)
+      // Push içindeki otomatik senkronizasyon da pull ile aynı güvenli akışı kullanır:
+      // force-prefix fetch, doğru uzak dal, autostash ve çakışma koruması.
+      await this.pull(projectPath, remote, localBranch, authToken, username, (message, percent) => {
+        onProgress?.(message, percent ?? 88)
+      })
+
+      // Pull upstream'i değiştirmiş olabilir; hedef dalı yeniden oku.
+      const refreshedUpstream = await this.getUpstreamInfo(projectPath, localBranch)
+      if (refreshedUpstream && refreshedUpstream.remote === remote) {
+        targetRemoteBranch = refreshedUpstream.branch
       }
 
-      throw err
+      onProgress?.("Yeniden GitHub'a gönderiliyor...", 92)
+      return await doPush(buildRefspec())
     }
   }
 
@@ -1670,13 +1917,27 @@ ${commonSecurity}`
       )
     }
 
-    let targetBranch = branch || (await this.getBranch(projectPath))
-    if (!targetBranch) {
-      targetBranch = 'main'
+    // Detached HEAD'de "pull" sessizce başarılı görünüp hiçbir şey yapmamalı.
+    const currentBranch = await this.getBranch(projectPath)
+    if (!currentBranch) {
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
     }
+    // Yerel işlemler her zaman CHECKED-OUT dal üzerinde yapılır. `branch`
+    // parametresi yalnızca hangi uzak dalın tercih edileceğini belirler; böylece
+    // eski bir UI durumundan gelen dal adı yanlışlıkla başka dala merge etmez.
+    const requestedBranch = branch?.trim() || currentBranch
+
+    // Yarım kalmış rebase/merge veya çözülmemiş çakışma varsa başlamadan dur.
+    const syncBlockReason = await this.getSyncBlockReason(projectPath, 'pull')
+    if (syncBlockReason) throw new Error(syncBlockReason)
 
     // Remote protokolü kontrolü (SSH vs HTTPS)
-    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({ stdout: '', stderr: '' }))
+    const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({
+      stdout: '',
+      stderr: '',
+    }))
     const remoteUrl = remoteUrlRes.stdout.trim()
     const isSsh = remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')
 
@@ -1686,44 +1947,111 @@ ${commonSecurity}`
       extraEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
     }
 
+    // Upstream varsa (ve aynı remote'taysa) onun dalını, yoksa istenen/yerel
+    // dal adını kullan. Örn. yerel `main` -> `origin/master` takip ediyorsa
+    // doğrudan origin/master çekilir.
+    const upstream = await this.getUpstreamInfo(projectPath, currentBranch)
+    const preferredRemoteBranch =
+      upstream && upstream.remote === remote ? upstream.branch : requestedBranch
+
     onProgress?.('Uzak referanslar kontrol ediliyor...', 25)
 
-    // 1) Fetch: Uzak dalı yerel izleme dalına indir
-    try {
-      await this.exec(
-        [...authArgs, 'fetch', remote, `${targetBranch}:refs/remotes/${remote}/${targetBranch}`],
-        projectPath,
-        extraEnv,
-        undefined,
-        {
-          timeoutMs: NETWORK_TIMEOUT_MS,
-          onStderr: (line) => {
-            if (line.includes('Counting objects') || line.includes('Compressing objects')) {
-              onProgress?.('Değişiklikler taranıyor...', 40)
-            } else if (line.includes('Total') || line.includes('Receiving objects')) {
-              onProgress?.('Uzak nesneler indiriliyor...', 60)
-            }
-          },
+    // 1) Fetch: Uzak dalı yerel izleme dalına indir.
+    // + prefix: uzak geçmiş yeniden yazılmış (force-push) olsa bile güncellenir.
+    const fetchResult = await this.resolveAndFetchRemoteBranch(
+      projectPath,
+      remote,
+      preferredRemoteBranch,
+      authArgs,
+      extraEnv,
+      (line) => {
+        if (line.includes('Counting objects') || line.includes('Compressing objects')) {
+          onProgress?.('Değişiklikler taranıyor...', 40)
+        } else if (line.includes('Total') || line.includes('Receiving objects')) {
+          onProgress?.('Uzak nesneler indiriliyor...', 60)
         }
-      )
-    } catch {
-      // Fallback: Standart fetch
-      await this.exec(
-        [...authArgs, 'fetch', remote, targetBranch],
-        projectPath,
-        extraEnv,
-        undefined,
-        { timeoutMs: NETWORK_TIMEOUT_MS }
-      )
+      }
+    )
+
+    // Uzak depo tamamen boş: hata değil, çekilecek bir şey de yok.
+    if (!fetchResult.branch) {
+      onProgress?.('Uzak depo boş. Çekilecek değişiklik yok.', 100)
+      return {
+        success: true,
+        message: 'Uzak depo henüz boş. Çekilecek bir değişiklik bulunmuyor.',
+        rawOutput: '',
+      }
+    }
+
+    const remoteBranch = fetchResult.branch
+    const trackingRef = `${remote}/${remoteBranch}`
+    const branchNote = remoteBranch !== currentBranch ? ` (${trackingRef})` : ''
+
+    // Upstream yoksa veya eksik upstream varsayılan dala düştüyse bağlantıyı düzelt.
+    const ensureUpstream = async () => {
+      if (upstream && upstream.remote !== remote) return
+      if (upstream && upstream.remote === remote && !fetchResult.usedFallback) return
+
+      // Uzakta aynı adlı dal yoksa varsayılan dala düşülür. Bu durumda upstream
+      // yalnızca main <-> master ad farkıysa kurulur. Keyfi bir dal (örn. feature)
+      // uzak varsayılana bağlanırsa sonraki push, feature commit'lerini main'e yazar.
+      if (fetchResult.usedFallback) {
+        const isDefaultBranchPair =
+          (currentBranch === 'main' && remoteBranch === 'master') ||
+          (currentBranch === 'master' && remoteBranch === 'main')
+        if (!isDefaultBranchPair) return
+      }
+
+      try {
+        await this.exec(
+          ['branch', `--set-upstream-to=${trackingRef}`, currentBranch],
+          projectPath,
+          extraEnv,
+          undefined,
+          { timeoutMs: 5000 }
+        )
+      } catch {
+        // Upstream kurulamazsa pull yine de başarılıdır.
+      }
+    }
+
+    const hasCommits = await this.hasAnyCommits(projectPath)
+
+    // 2a) Yerelde hiç commit yoksa rebase mümkün değildir; fast-forward merge
+    // uzak commitleri ve dosyaları güvenle getirir (yerel dosyalar korunur).
+    if (!hasCommits) {
+      onProgress?.('Uzak depodaki ilk commitler alınıyor...', 75)
+      try {
+        await this.exec(['merge', '--ff-only', trackingRef], projectPath, extraEnv, undefined, {
+          timeoutMs: NETWORK_TIMEOUT_MS,
+        })
+      } catch (mergeErr: any) {
+        const mergeRaw = `${mergeErr.stderr || ''}\n${mergeErr.message || ''}`
+        if (this.isWorkingTreeOverwriteError(mergeRaw)) {
+          const overwrite = new Error(
+            'Uzak depodaki dosyalar, yerel takip edilmeyen dosyalarınızla çakışıyor. ' +
+              'Veri kaybını önlemek için işlem durduruldu. Çakışan yerel dosyaları taşıyıp yeniden deneyin.'
+          )
+          ;(overwrite as any).stderr = mergeErr.stderr
+          ;(overwrite as any).stdout = mergeErr.stdout
+          throw overwrite
+        }
+        throw mergeErr
+      }
+
+      await ensureUpstream()
+      onProgress?.('Tamamlandı!', 100)
+      return {
+        success: true,
+        message: `Uzak depodaki ilk commitler yerel projeye başarıyla alındı${branchNote}.`,
+        rawOutput: '',
+      }
     }
 
     onProgress?.('Uzak değişiklikler birleştiriliyor (git rebase)...', 75)
 
-    // 2) Birleştirme (Rebase + Autostash):
-    // FETCH_HEAD'deki çoklu dal karmaşasını ve 'Cannot rebase onto multiple branches' hatasını
-    // önlemek için doğrudan hedeflenen izleme referansına (refs/remotes/<remote>/<targetBranch>) rebase edilir.
-    const trackingRef = `${remote}/${targetBranch}`
-
+    // 2b) Normal durum: Rebase + Autostash.
+    // FETCH_HEAD'deki çoklu dal karmaşasını önlemek için doğrudan izleme referansına rebase edilir.
     try {
       const { stdout, stderr } = await this.exec(
         ['rebase', '--autostash', trackingRef],
@@ -1739,25 +2067,27 @@ ${commonSecurity}`
       )
 
       const combined = `${stdout}\n${stderr}`.trim()
-      if (
-        combined.toLowerCase().includes('applied autostash resulted in conflicts') ||
-        combined.toLowerCase().includes('conflicts in autostash') ||
-        combined.toLowerCase().includes('cannot autostash')
-      ) {
-        throw new Error(
-          'Autostash çakışması: Yerel saklanan değişiklikleriniz uzak güncellemelerle çakıştı. Terminali açarak çakışmaları çözün.'
-        )
+      await ensureUpstream()
+
+      // Rebase "başarılı" görünse bile autostash geri uygulanırken çakışabilir.
+      // Bazı Git sürümleri bu durumda exit code 0 döner; mutlaka kontrol edilir.
+      const hasUnmerged = await this.hasUnmergedFiles(projectPath)
+
+      if (this.isAutostashConflict(combined) || hasUnmerged) {
+        throw this.autostashConflictError(combined)
       }
+
+      const lowerCombined = combined.toLowerCase()
       const isAlreadyUpToDate =
-        combined.toLowerCase().includes('already up to date') ||
-        combined.toLowerCase().includes('already up-to-date') ||
-        combined.toLowerCase().includes('is up to date')
+        lowerCombined.includes('already up to date') ||
+        lowerCombined.includes('already up-to-date') ||
+        lowerCombined.includes('is up to date')
 
       onProgress?.('Tamamlandı!', 100)
 
       const message = isAlreadyUpToDate
         ? 'Depo zaten güncel. Uzak depoda yeni bir değişiklik bulunmuyor.'
-        : 'Uzak depodaki son versiyon ve değişiklikler başarıyla çekildi.'
+        : `Uzak depodaki son versiyon ve değişiklikler başarıyla çekildi${branchNote}.`
 
       return {
         success: true,
@@ -1767,19 +2097,50 @@ ${commonSecurity}`
     } catch (err: any) {
       const raw = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.toLowerCase()
 
-      if (
+      if (this.isWorkingTreeOverwriteError(raw)) {
+        const overwrite = new Error(
+          'Uzak depodaki dosyalar, yerel takip edilmeyen dosyalarınızla çakışıyor. ' +
+            'Veri kaybını önlemek için işlem durduruldu. Çakışan yerel dosyaları taşıyıp yeniden deneyin.'
+        )
+        ;(overwrite as any).stderr = err.stderr
+        ;(overwrite as any).stdout = err.stdout
+        throw overwrite
+      }
+
+      // Autostash uygulanırken çakışma: rebase tamamlanmış olabilir; abort etme,
+      // kullanıcının stash'ini koru ve özel mesaj göster.
+      if (this.isAutostashConflict(raw)) {
+        throw this.autostashConflictError(
+          `${err.stderr || ''}\n${err.stdout || ''}`.trim() || err.message || raw
+        )
+      }
+
+      const isConflict =
         raw.includes('conflict') ||
         raw.includes('could not apply') ||
         raw.includes('rebase in progress') ||
         raw.includes('cannot autostash') ||
         raw.includes('needs merge') ||
         raw.includes('unmerged')
-      ) {
-        try {
-          await this.exec(['rebase', '--abort'], projectPath, extraEnv)
-        } catch {
-          // ignore
+
+      if (isConflict) {
+        // Sadece gerçekten bizim başlattığımız bir rebase varsa abort et.
+        const op = await this.getInProgressOperation(projectPath)
+        let abortOutput = ''
+        if (op === 'rebase') {
+          try {
+            const aborted = await this.exec(['rebase', '--abort'], projectPath, extraEnv)
+            abortOutput = `${aborted.stdout}\n${aborted.stderr}`.trim()
+          } catch (abortErr: any) {
+            abortOutput = `${abortErr?.stderr || ''}\n${abortErr?.message || ''}`.trim()
+          }
         }
+
+        // Rebase iptal edilirken autostash geri uygulanırken de çakışabilir.
+        if (this.isAutostashConflict(abortOutput)) {
+          throw this.autostashConflictError(abortOutput)
+        }
+
         const conflict = new Error(
           'Uzak depodaki değişiklikler ile yerel değişiklikleriniz arasında çakışma (conflict) var. ' +
             'Veri kaybını önlemek için işlem durduruldu. Terminali açarak çakışmaları çözebilirsiniz.'
@@ -1791,6 +2152,38 @@ ${commonSecurity}`
 
       throw err
     }
+  }
+
+  /** Autostash geri uygulanırken oluşan çakışmayı yakalar (Git sürümüne göre exit code 0 veya != 0). */
+  private isAutostashConflict(raw: string): boolean {
+    const lower = String(raw || '').toLowerCase()
+    return (
+      /autostash[^\n]*conflict|conflict[^\n]*autostash/i.test(String(raw || '')) ||
+      lower.includes('cannot autostash') ||
+      (lower.includes('autostash') && lower.includes('applying them')) ||
+      (lower.includes('stashed') && lower.includes('resulted in conflicts'))
+    )
+  }
+
+  private autostashConflictError(raw: string): Error {
+    const conflict = new Error(
+      'Uzak depodaki değişiklikler çekildi, ancak yerel kaydedilmemiş değişiklikleriniz (autostash) bu değişikliklerle çakıştı. ' +
+        'Değişiklikleriniz `git stash list` içinde güvende. Çakışan dosyaları düzenleyip `git add` ile çözdükten sonra `git stash drop` çalıştırabilirsiniz.'
+    )
+    ;(conflict as any).stderr = raw
+    ;(conflict as any).stdout = ''
+    return conflict
+  }
+
+  /** Git'in "untracked working tree files would be overwritten" hatasını yakalar */
+  private isWorkingTreeOverwriteError(raw: string): boolean {
+    const lower = String(raw || '').toLowerCase()
+    return (
+      lower.includes('untracked working tree files would be overwritten') ||
+      lower.includes('would be overwritten by') ||
+      lower.includes('would be overwritten by merge') ||
+      lower.includes('would be overwritten by checkout')
+    )
   }
 
   /**
@@ -1805,16 +2198,54 @@ ${commonSecurity}`
   ): Promise<IncomingCommit[]> {
     if (!this.isGitRepo(projectPath)) return []
 
-    const targetBranch = branch || (await this.getBranch(projectPath))
-    if (!targetBranch) return []
+    const currentBranch = await this.getBranch(projectPath)
+    if (!currentBranch) return []
 
-    await this.fetchRemote(projectPath, remote, authToken, username)
+    const requestedBranch = branch?.trim() || currentBranch
+    const upstream = await this.getUpstreamInfo(projectPath, currentBranch)
+    let remoteBranch =
+      upstream && upstream.remote === remote ? upstream.branch : requestedBranch
+
+    // Fetch başarısız olsa bile mevcut uzak izleme referansıyla listelemeyi dene.
+    try {
+      const remoteUrlRes = await this.exec(['remote', 'get-url', remote], projectPath).catch(() => ({
+        stdout: '',
+        stderr: '',
+      }))
+      const remoteUrl = remoteUrlRes.stdout.trim()
+      const isSsh = remoteUrl.startsWith('git@') || remoteUrl.startsWith('ssh://')
+      const authArgs = isSsh ? [] : this.buildAuthArgs(authToken, username)
+      const extraEnv: Record<string, string> = {}
+      if (isSsh) {
+        extraEnv.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'
+      }
+
+      const fetched = await this.resolveAndFetchRemoteBranch(
+        projectPath,
+        remote,
+        remoteBranch,
+        authArgs,
+        extraEnv,
+        undefined,
+        15_000
+      )
+      // Uzak depo boş.
+      if (!fetched.branch) return []
+      remoteBranch = fetched.branch
+    } catch {
+      // Ağ hatası: aşağıdaki log mevcut tracking ref ile denenir.
+    }
 
     try {
+      const hasCommits = await this.hasAnyCommits(projectPath)
+      const range = hasCommits
+        ? `HEAD..${remote}/${remoteBranch}`
+        : `${remote}/${remoteBranch}`
+
       const { stdout } = await this.exec(
         [
           'log',
-          `HEAD..${remote}/${targetBranch}`,
+          range,
           `--format=%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%cI`,
           '-n',
           '50',
@@ -1997,6 +2428,22 @@ ${commonSecurity}`
           'Proje dosyalarınızın tamamı .gitignore içinde filtrelenmiş olabilir.',
           'Proje klasörünün boş olmadığından emin olun.',
           'Dosyalarınız commit edildikten sonra push işlemini tekrar deneyin.',
+        ],
+        rawStderr: raw,
+      }
+    }
+
+    if (this.isAutostashConflict(raw)) {
+      return {
+        title: 'Autostash Çakışması',
+        message:
+          typeof error?.message === 'string' && error.message.trim()
+            ? error.message
+            : 'Uzak depodaki değişiklikler çekildi, ancak yerel kaydedilmemiş değişiklikleriniz (autostash) bu değişikliklerle çakıştı.',
+        suggestions: [
+          'Değişiklikleriniz `git stash list` içinde güvende; veri kaybı olmadı.',
+          'Çakışan dosyaları editörünüzde açıp <<<<<<< ve >>>>>>> işaretli satırları düzenleyin, ardından `git add` çalıştırın.',
+          'Çakışmaları çözdükten sonra `git stash drop` ile yedek stash kaydını temizleyebilirsiniz.',
         ],
         rawStderr: raw,
       }

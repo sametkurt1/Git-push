@@ -781,6 +781,353 @@ async function runTests() {
   assert(cloneThrew, 'Dolu klasöre klonlama güvenle engellendi')
 
   // ------------------------------------------------------------------
+  section('TEST 24: pull/push regresyonları (unborn, boş remote, upstream, detached, yarım rebase, autostash)')
+  const syncTestDir = path.join(FIXTURE_DIR, 'sync-regressions')
+  fs.mkdirSync(syncTestDir, { recursive: true })
+
+  const configureIdentity = (repo) => {
+    git(['config', 'user.name', 'GitHub Push Manager Test'], repo)
+    git(['config', 'user.email', 'test@gpm.local'], repo)
+    git(['config', 'commit.gpgsign', 'false'], repo)
+  }
+  const upstreamOf = (repo) => {
+    try {
+      return git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], repo).trim()
+    } catch {
+      return ''
+    }
+  }
+
+  // A) Yerelde hiç commit yokken (unborn branch) pull çöküyordu:
+  // "fatal: Could not resolve HEAD to a commit"
+  const unbornBare = path.join(syncTestDir, 'unborn.git')
+  git(['init', '--bare', unbornBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], unbornBare)
+  const unbornSeed = path.join(syncTestDir, 'unborn-seed')
+  fs.mkdirSync(unbornSeed)
+  git(['init', '-b', 'main'], unbornSeed)
+  fs.writeFileSync(path.join(unbornSeed, 'from-remote.txt'), 'remote icerik\n', 'utf8')
+  git(['add', '.'], unbornSeed)
+  git(['commit', '-m', 'Uzak ilk commit'], unbornSeed)
+  git(['remote', 'add', 'origin', unbornBare], unbornSeed)
+  git(['push', '-u', 'origin', 'main'], unbornSeed)
+
+  const unbornLocal = path.join(syncTestDir, 'unborn-local')
+  fs.mkdirSync(unbornLocal)
+  git(['init', '-b', 'main'], unbornLocal)
+  git(['remote', 'add', 'origin', unbornBare], unbornLocal)
+
+  const unbornIncoming = await svc.getIncomingCommits(unbornLocal, 'origin', 'main')
+  assert(unbornIncoming.length === 1, 'Unborn dalda getIncomingCommits uzak commiti listeler')
+  const unbornPull = await svc.pull(unbornLocal, 'origin', 'main')
+  assert(unbornPull.success === true, 'Unborn dalda pull başarılı oldu (regresyon)')
+  assert(fs.existsSync(path.join(unbornLocal, 'from-remote.txt')), 'Unborn dalda uzak dosyalar çalışma alanına indi')
+  assert(upstreamOf(unbornLocal) === 'origin/main', 'Unborn dalda upstream origin/main olarak kuruldu')
+
+  // B) Tamamen boş remote'da pull hata vermemeli.
+  const emptyBare = path.join(syncTestDir, 'empty.git')
+  git(['init', '--bare', emptyBare], syncTestDir)
+  const emptyLocal = path.join(syncTestDir, 'empty-local')
+  fs.mkdirSync(emptyLocal)
+  git(['init', '-b', 'main'], emptyLocal)
+  fs.writeFileSync(path.join(emptyLocal, 'local.txt'), 'yerel\n', 'utf8')
+  git(['add', '.'], emptyLocal)
+  git(['commit', '-m', 'Yerel commit'], emptyLocal)
+  git(['remote', 'add', 'origin', emptyBare], emptyLocal)
+  const emptyPull = await svc.pull(emptyLocal, 'origin', 'main')
+  assert(emptyPull.success === true, 'Boş remote pull başarılı (no-op) döner (regresyon)')
+  assert(emptyPull.message.includes('boş'), 'Boş remote için açıklayıcı mesaj verir')
+  assert(upstreamOf(emptyLocal) === '', 'Boş remote için sahte upstream kurulmaz')
+
+  // C) Yerel `main` uzak `master`'ı takip ettiğinde pull/push doğru dala gitmeli.
+  const masterBare = path.join(syncTestDir, 'master.git')
+  git(['init', '--bare', masterBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/master'], masterBare)
+  const masterSeed = path.join(syncTestDir, 'master-seed')
+  fs.mkdirSync(masterSeed)
+  git(['init', '-b', 'master'], masterSeed)
+  fs.writeFileSync(path.join(masterSeed, 'remote.txt'), 'master icerik\n', 'utf8')
+  git(['add', '.'], masterSeed)
+  git(['commit', '-m', 'Master ilk commit'], masterSeed)
+  git(['remote', 'add', 'origin', masterBare], masterSeed)
+  git(['push', '-u', 'origin', 'master'], masterSeed)
+
+  const mainTracksMaster = path.join(syncTestDir, 'main-tracks-master')
+  fs.mkdirSync(mainTracksMaster)
+  git(['init', '-b', 'main'], mainTracksMaster)
+  configureIdentity(mainTracksMaster)
+  fs.writeFileSync(path.join(mainTracksMaster, 'local.txt'), 'yerel\n', 'utf8')
+  git(['add', '.'], mainTracksMaster)
+  git(['commit', '-m', 'Yerel main commit'], mainTracksMaster)
+  git(['remote', 'add', 'origin', masterBare], mainTracksMaster)
+
+  const masterIncoming = await svc.getIncomingCommits(mainTracksMaster, 'origin', 'main')
+  assert(masterIncoming.length === 1, 'main -> origin/master için incoming commit bulundu (regresyon)')
+  const masterPull = await svc.pull(mainTracksMaster, 'origin', 'main')
+  assert(masterPull.success === true, 'main dalı origin/master üzerine başarıyla rebase edildi')
+  assert(upstreamOf(mainTracksMaster) === 'origin/master', 'Pull sonrası upstream origin/master oldu')
+  assert(fs.existsSync(path.join(mainTracksMaster, 'remote.txt')), 'Master dalındaki dosya main çalışma alanına geldi')
+
+  // Aynı upstream ile non-fast-forward push: otomatik rebase ve doğru hedef dal.
+  const masterPeer = path.join(syncTestDir, 'master-peer')
+  git(['clone', '-b', 'master', masterBare, masterPeer], syncTestDir)
+  configureIdentity(masterPeer)
+  fs.writeFileSync(path.join(masterPeer, 'peer.txt'), 'peer\n', 'utf8')
+  git(['add', '.'], masterPeer)
+  git(['commit', '-m', 'Uzak master commit'], masterPeer)
+  git(['push', 'origin', 'master'], masterPeer)
+
+  fs.writeFileSync(path.join(mainTracksMaster, 'local2.txt'), 'yerel2\n', 'utf8')
+  git(['add', '.'], mainTracksMaster)
+  git(['commit', '-m', 'Yerel main commit 2'], mainTracksMaster)
+  await svc.push(mainTracksMaster, 'origin', 'main')
+  assert(upstreamOf(mainTracksMaster) === 'origin/master', 'Push sonrası upstream origin/master korundu')
+  const masterHeadMsg = execFileSync(
+    'git',
+    ['--git-dir', masterBare, 'log', '-1', '--format=%s', 'master'],
+    { encoding: 'utf8' }
+  ).trim()
+  assert(masterHeadMsg === 'Yerel main commit 2', 'Push, main yerine upstream hedefi olan master dalına gitti')
+  const allRemoteHeads = execFileSync(
+    'git',
+    ['--git-dir', masterBare, 'for-each-ref', '--format=%(refname:short)', 'refs/heads'],
+    { encoding: 'utf8' }
+  ).trim()
+  assert(allRemoteHeads === 'master', `Uzakta yalnızca master dalı var, alınan: ${allRemoteHeads}`)
+
+  // C2) Uzakta karşılığı olmayan keyfi bir dal (feature), varsayılan dala
+  // bağlanmamalı. Aksi halde sonraki push feature commit'lerini main'e yazardı.
+  const featureBare = path.join(syncTestDir, 'feature.git')
+  git(['init', '--bare', featureBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], featureBare)
+  const featureSeed = path.join(syncTestDir, 'feature-seed')
+  fs.mkdirSync(featureSeed)
+  git(['init', '-b', 'main'], featureSeed)
+  configureIdentity(featureSeed)
+  fs.writeFileSync(path.join(featureSeed, 'main.txt'), 'main icerik\n', 'utf8')
+  git(['add', '.'], featureSeed)
+  git(['commit', '-m', 'Main ilk commit'], featureSeed)
+  git(['remote', 'add', 'origin', featureBare], featureSeed)
+  git(['push', '-u', 'origin', 'main'], featureSeed)
+
+  const featureLocal = path.join(syncTestDir, 'feature-local')
+  fs.mkdirSync(featureLocal)
+  git(['init', '-b', 'feature'], featureLocal)
+  configureIdentity(featureLocal)
+  fs.writeFileSync(path.join(featureLocal, 'feature.txt'), 'feature icerik\n', 'utf8')
+  git(['add', '.'], featureLocal)
+  git(['commit', '-m', 'Feature commit'], featureLocal)
+  git(['remote', 'add', 'origin', featureBare], featureLocal)
+
+  const featurePull = await svc.pull(featureLocal, 'origin', 'feature')
+  assert(featurePull.success === true, 'Uzakta olmayan feature dalı varsayılan daldan pull edebildi')
+  assert(
+    upstreamOf(featureLocal) === '',
+    `Feature dalı uzak varsayılan dala upstream bağlanmadı (alınan: ${upstreamOf(featureLocal)})`
+  )
+  await svc.push(featureLocal, 'origin', 'feature')
+  assert(upstreamOf(featureLocal) === 'origin/feature', 'Feature push sonrası upstream origin/feature oldu')
+  const featureMainMsg = execFileSync(
+    'git',
+    ['--git-dir', featureBare, 'log', '-1', '--format=%s', 'main'],
+    { encoding: 'utf8' }
+  ).trim()
+  assert(featureMainMsg === 'Main ilk commit', 'Feature push, main dalını değiştirmedi (regresyon)')
+  const featureHeadMsg = execFileSync(
+    'git',
+    ['--git-dir', featureBare, 'log', '-1', '--format=%s', 'feature'],
+    { encoding: 'utf8' }
+  ).trim()
+  assert(featureHeadMsg === 'Feature commit', 'Feature push kendi uzak dalına gitti')
+
+  // D) Detached HEAD'de pull/push sessizce başarılı görünmemeli.
+  const detachedRepo = path.join(syncTestDir, 'detached')
+  fs.mkdirSync(detachedRepo)
+  git(['init', '-b', 'main'], detachedRepo)
+  fs.writeFileSync(path.join(detachedRepo, 'a.txt'), 'a\n', 'utf8')
+  git(['add', '.'], detachedRepo)
+  git(['commit', '-m', 'ilk'], detachedRepo)
+  git(['remote', 'add', 'origin', emptyBare], detachedRepo)
+  git(['checkout', '--detach'], detachedRepo)
+  let detachedPullErr = ''
+  try {
+    await svc.pull(detachedRepo, 'origin', 'main')
+  } catch (e) {
+    detachedPullErr = e.message
+  }
+  let detachedPushErr = ''
+  try {
+    await svc.push(detachedRepo, 'origin', 'main')
+  } catch (e) {
+    detachedPushErr = e.message
+  }
+  assert(detachedPullErr.includes('Detached HEAD'), 'Detached HEAD pull açık hatayla reddedildi (regresyon)')
+  assert(detachedPushErr.includes('Detached HEAD'), 'Detached HEAD push açık hatayla reddedildi (regresyon)')
+
+  // E) Devam eden rebase varken pull/push anlaşılır hata vermeli.
+  const blockedRepo = path.join(syncTestDir, 'blocked')
+  fs.mkdirSync(blockedRepo)
+  git(['init', '-b', 'main'], blockedRepo)
+  fs.writeFileSync(path.join(blockedRepo, 'b.txt'), 'b\n', 'utf8')
+  git(['add', '.'], blockedRepo)
+  git(['commit', '-m', 'ilk'], blockedRepo)
+  git(['remote', 'add', 'origin', emptyBare], blockedRepo)
+  const fakeRebaseDir = path.join(blockedRepo, '.git', 'rebase-merge')
+  fs.mkdirSync(fakeRebaseDir, { recursive: true })
+  let blockedPullErr = ''
+  try {
+    await svc.pull(blockedRepo, 'origin', 'main')
+  } catch (e) {
+    blockedPullErr = e.message
+  }
+  let blockedPushErr = ''
+  try {
+    await svc.push(blockedRepo, 'origin', 'main')
+  } catch (e) {
+    blockedPushErr = e.message
+  }
+  assert(blockedPullErr.includes('rebase'), 'Yarım rebase varken pull anlaşılır hata verir (regresyon)')
+  assert(blockedPushErr.includes('rebase'), 'Yarım rebase varken push anlaşılır hata verir (regresyon)')
+  fs.rmSync(fakeRebaseDir, { recursive: true, force: true })
+
+  // F) Autostash geri uygulanırken çakışma: Git exit code 0 dönse bile başarı sayılmamalı.
+  const astBare = path.join(syncTestDir, 'autostash.git')
+  git(['init', '--bare', astBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], astBare)
+  const astLocal = path.join(syncTestDir, 'autostash-local')
+  fs.mkdirSync(astLocal)
+  git(['init', '-b', 'main'], astLocal)
+  configureIdentity(astLocal)
+  fs.writeFileSync(path.join(astLocal, 'conflict.txt'), 'base\n', 'utf8')
+  git(['add', '.'], astLocal)
+  git(['commit', '-m', 'Base'], astLocal)
+  git(['remote', 'add', 'origin', astBare], astLocal)
+  git(['push', '-u', 'origin', 'main'], astLocal)
+
+  const astPeer = path.join(syncTestDir, 'autostash-peer')
+  git(['clone', '-b', 'main', astBare, astPeer], syncTestDir)
+  configureIdentity(astPeer)
+  fs.writeFileSync(path.join(astPeer, 'conflict.txt'), 'remote\n', 'utf8')
+  git(['add', '.'], astPeer)
+  git(['commit', '-m', 'Uzak degisiklik'], astPeer)
+  git(['push', 'origin', 'main'], astPeer)
+
+  fs.writeFileSync(path.join(astLocal, 'conflict.txt'), 'local\n', 'utf8')
+  let autostashError = null
+  try {
+    await svc.pull(astLocal, 'origin', 'main')
+  } catch (e) {
+    autostashError = e
+  }
+  assert(autostashError?.message.includes('autostash'), 'Autostash çakışması başarı olarak raporlanmaz (regresyon)')
+  const formattedAutostash = svc.formatGitError(autostashError)
+  assert(
+    formattedAutostash.title === 'Autostash Çakışması',
+    `Autostash hatası kullanıcıya özel başlıkla gösterilir (alınan: ${formattedAutostash.title})`
+  )
+  assert(git(['stash', 'list'], astLocal).includes('autostash'), 'Çakışan autostash stash listesinde korunur')
+  assert(
+    git(['status', '--porcelain'], astLocal).includes('UU'),
+    'Autostash çakışması unmerged dosya bırakır (veri kaybı yok)'
+  )
+
+  // G) Gerçek rebase çakışması: abort edilmeli, yerel commit/dosya korunmalı.
+  const conflictBare = path.join(syncTestDir, 'conflict.git')
+  git(['init', '--bare', conflictBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], conflictBare)
+  const conflictSeed = path.join(syncTestDir, 'conflict-seed')
+  fs.mkdirSync(conflictSeed)
+  git(['init', '-b', 'main'], conflictSeed)
+  fs.writeFileSync(path.join(conflictSeed, 'conflict.txt'), 'base\n', 'utf8')
+  git(['add', '.'], conflictSeed)
+  git(['commit', '-m', 'Base'], conflictSeed)
+  git(['remote', 'add', 'origin', conflictBare], conflictSeed)
+  git(['push', '-u', 'origin', 'main'], conflictSeed)
+
+  const conflictLocal = path.join(syncTestDir, 'conflict-local')
+  git(['clone', '-b', 'main', conflictBare, conflictLocal], syncTestDir)
+  configureIdentity(conflictLocal)
+  const conflictPeer = path.join(syncTestDir, 'conflict-peer')
+  git(['clone', '-b', 'main', conflictBare, conflictPeer], syncTestDir)
+  configureIdentity(conflictPeer)
+
+  fs.writeFileSync(path.join(conflictLocal, 'conflict.txt'), 'local commit\n', 'utf8')
+  git(['add', '.'], conflictLocal)
+  git(['commit', '-m', 'Yerel degisiklik'], conflictLocal)
+
+  fs.writeFileSync(path.join(conflictPeer, 'conflict.txt'), 'remote\n', 'utf8')
+  git(['add', '.'], conflictPeer)
+  git(['commit', '-m', 'Uzak degisiklik'], conflictPeer)
+  git(['push', 'origin', 'main'], conflictPeer)
+
+  let rebaseConflictErr = null
+  try {
+    await svc.pull(conflictLocal, 'origin', 'main')
+  } catch (e) {
+    rebaseConflictErr = e
+  }
+  assert(!!rebaseConflictErr, 'Gerçek rebase çakışması hata olarak raporlanır')
+  assert(
+    await svc.getInProgressOperation(conflictLocal) === null,
+    'Çakışan rebase otomatik abort edildi (regresyon)'
+  )
+  assert(
+    git(['log', '-1', '--format=%s'], conflictLocal).trim() === 'Yerel degisiklik',
+    'Rebase çakışması sonrası yerel commit korunur'
+  )
+  const conflictLocalContent = fs.readFileSync(path.join(conflictLocal, 'conflict.txt'), 'utf8')
+  assert(
+    conflictLocalContent.includes('local commit') && !conflictLocalContent.includes('<<<<<<<'),
+    'Rebase çakışması sonrası yerel dosya içeriği bozulmaz'
+  )
+
+  let pushConflictErr = null
+  try {
+    await svc.push(conflictLocal, 'origin', 'main')
+  } catch (e) {
+    pushConflictErr = e
+  }
+  assert(pushConflictErr !== null, 'Çakışma varken push güvenle durdurulur')
+  assert(
+    await svc.getInProgressOperation(conflictLocal) === null,
+    'Push otomatik senkronizasyonu sonrası rebase state kalmaz'
+  )
+
+  // H) Uzak dosya, takip edilmeyen yerel dosyanın üzerine yazılmamalı.
+  const overwriteBare = path.join(syncTestDir, 'overwrite.git')
+  git(['init', '--bare', overwriteBare], syncTestDir)
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], overwriteBare)
+  const overwriteLocal = path.join(syncTestDir, 'overwrite-local')
+  fs.mkdirSync(overwriteLocal)
+  git(['init', '-b', 'main'], overwriteLocal)
+  fs.writeFileSync(path.join(overwriteLocal, 'base.txt'), 'base\n', 'utf8')
+  git(['add', '.'], overwriteLocal)
+  git(['commit', '-m', 'Base'], overwriteLocal)
+  git(['remote', 'add', 'origin', overwriteBare], overwriteLocal)
+  git(['push', '-u', 'origin', 'main'], overwriteLocal)
+
+  const overwritePeer = path.join(syncTestDir, 'overwrite-peer')
+  git(['clone', '-b', 'main', overwriteBare, overwritePeer], syncTestDir)
+  configureIdentity(overwritePeer)
+  fs.writeFileSync(path.join(overwritePeer, 'new.txt'), 'remote icerik\n', 'utf8')
+  git(['add', '.'], overwritePeer)
+  git(['commit', '-m', 'Yeni uzak dosya'], overwritePeer)
+  git(['push', 'origin', 'main'], overwritePeer)
+
+  fs.writeFileSync(path.join(overwriteLocal, 'new.txt'), 'yerel takip edilmeyen\n', 'utf8')
+  let overwriteErr = null
+  try {
+    await svc.pull(overwriteLocal, 'origin', 'main')
+  } catch (e) {
+    overwriteErr = e
+  }
+  assert(!!overwriteErr, 'Takip edilmeyen dosya çakışması hata olarak raporlanır')
+  assert(
+    fs.readFileSync(path.join(overwriteLocal, 'new.txt'), 'utf8') === 'yerel takip edilmeyen\n',
+    'Takip edilmeyen yerel dosya uzak dosya ile ezilmedi (regresyon)'
+  )
+
+  // ------------------------------------------------------------------
   fs.rmSync(FIXTURE_DIR, { recursive: true, force: true })
 
   console.log('\n====================================================')

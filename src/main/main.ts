@@ -712,6 +712,34 @@ async function runPush(
   })
 }
 
+async function repairMalformedOriginUrl(
+  projectPath: string,
+  remoteInfo: { remoteUrl: string | null; githubOwner: string | null; githubRepo: string | null },
+  projectName: string
+): Promise<string | null> {
+  // Bozuk remote URL (boşluk veya %20 içeren) pull/push'u imkânsız kılar.
+  // Düzeltme yalnızca KULLANICININ push/pull eylemi sırasında yapılır -
+  // tarama sırasında asla .git/config değiştirilmez.
+  if (
+    !remoteInfo.githubOwner ||
+    !remoteInfo.githubRepo ||
+    (!remoteInfo.remoteUrl?.includes(' ') && !remoteInfo.remoteUrl?.includes('%20'))
+  ) {
+    return null
+  }
+
+  const fixedUrl = `https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}.git`
+  await gitService.addRemote(projectPath, 'origin', fixedUrl)
+  storeService.addHistory({
+    projectName,
+    projectPath,
+    action: 'connect_remote',
+    status: 'success',
+    details: `Hatalı remote URL düzeltildi: ${remoteInfo.remoteUrl} -> ${fixedUrl}`,
+  })
+  return fixedUrl
+}
+
 async function performPush(
   event: Electron.IpcMainInvokeEvent,
   projectPath: string,
@@ -739,6 +767,14 @@ async function performPush(
       throw new Error('Klasör bir Git repository değil.')
     }
 
+    // Detached HEAD'de commit oluşturmak/`git add .` yapmak yerine en başta dur.
+    const currentBranch = await gitService.getBranch(projectPath)
+    if (!currentBranch) {
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
+    }
+
     // 100 MB üzeri dosya kontrolü (GitHub push limit)
     const oversized = await gitService.checkOversizedFiles(projectPath)
     if (oversized.length > 0) {
@@ -759,27 +795,17 @@ async function performPush(
       )
     }
 
-    // Bozuk remote URL (boşluk veya %20 içeren) push'u imkânsız kılar.
-    // Düzeltme yalnızca KULLANICININ push eylemi sırasında yapılır - tarama sırasında
-    // asla .git/config değiştirilmez.
-    if (
-      remoteInfo.githubOwner &&
-      remoteInfo.githubRepo &&
-      (remoteInfo.remoteUrl?.includes(' ') || remoteInfo.remoteUrl?.includes('%20'))
-    ) {
-      const fixedUrl = `https://github.com/${remoteInfo.githubOwner}/${remoteInfo.githubRepo}.git`
-      await gitService.addRemote(projectPath, 'origin', fixedUrl)
+    // `git add .` çalıştırmadan ÖNCE yarım kalmış rebase/merge veya çözülmemiş
+    // çakışma var mı kontrol et; aksi halde çakışma işaretleri commit edilebilir.
+    const syncBlockReason = await gitService.getSyncBlockReason(projectPath, 'push')
+    if (syncBlockReason) throw new Error(syncBlockReason)
+
+    const repairedUrl = await repairMalformedOriginUrl(projectPath, remoteInfo, projectName)
+    if (repairedUrl) {
       sendProgress({
         step: 'git_add',
         message: 'Hatalı remote URL düzeltiliyor...',
         percent: 35,
-      })
-      storeService.addHistory({
-        projectName,
-        projectPath,
-        action: 'connect_remote',
-        status: 'success',
-        details: `Hatalı remote URL düzeltildi: ${remoteInfo.remoteUrl} -> ${fixedUrl}`,
       })
     }
 
@@ -836,12 +862,6 @@ async function performPush(
       percent: 85,
     })
 
-    const currentBranch = await gitService.getBranch(projectPath)
-    if (!currentBranch) {
-      throw new Error(
-        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
-      )
-    }
     const branch = currentBranch
     await gitService.push(
       projectPath,
@@ -955,11 +975,27 @@ async function performPull(event: Electron.IpcMainInvokeEvent, projectPath: stri
       throw new Error('Klasör bir Git repository değil.')
     }
 
+    const branch = await gitService.getBranch(projectPath)
+    if (!branch) {
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
+    }
+
     const remoteInfo = await gitService.getRemoteInfo(projectPath)
     if (!remoteInfo.hasRemote) {
       throw new Error(
         'Bu projede GitHub bağlantısı (remote) yok. Önce "Bağla" veya "GITHUB REPOSITORY OLUŞTUR" butonunu kullanın.'
       )
+    }
+
+    const repairedUrl = await repairMalformedOriginUrl(projectPath, remoteInfo, projectName)
+    if (repairedUrl) {
+      sendProgress({
+        step: 'git_fetch',
+        message: 'Hatalı remote URL düzeltiliyor...',
+        percent: 25,
+      })
     }
 
     if (!currentUser && token) {
@@ -975,8 +1011,6 @@ async function performPull(event: Electron.IpcMainInvokeEvent, projectPath: stri
       message: "GitHub'dan son commitler alınıyor...",
       percent: 35,
     })
-
-    const branch = (await gitService.getBranch(projectPath)) || 'main'
 
     const result = await gitService.pull(
       projectPath,
@@ -1316,7 +1350,12 @@ async function runInitAndCreateRepo(
       percent: 80,
     })
 
-    const branch = (await gitService.getBranch(projectPath)) || 'main'
+    const branch = await gitService.getBranch(projectPath)
+    if (!branch) {
+      throw new Error(
+        'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+      )
+    }
     await gitService.push(
       projectPath,
       'origin',
@@ -1460,7 +1499,12 @@ async function runConnectRemote(
         percent: 75,
       })
 
-      const branch = (await gitService.getBranch(projectPath)) || 'main'
+      const branch = await gitService.getBranch(projectPath)
+      if (!branch) {
+        throw new Error(
+          'Proje şu anda Detached HEAD (bağımsız commit) durumunda. Uzak dalın üzerine yanlışlıkla yazılmasını önlemek için önce bir dala (branch) geçiş yapın.'
+        )
+      }
       await gitService.push(
         projectPath,
         'origin',

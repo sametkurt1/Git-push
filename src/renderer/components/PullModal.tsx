@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   X,
   ArrowDownLeft,
@@ -43,6 +43,23 @@ export const PullModal: React.FC<PullModalProps> = ({
   const [showRawOutput, setShowRawOutput] = useState(false)
 
   const projectPath = project.path
+  const closeTimerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleClose = useCallback(() => {
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null
+      onClose()
+    }, 1800)
+  }, [clearCloseTimer, onClose])
 
   const executePull = useCallback(async () => {
     setIsPulling(true)
@@ -50,11 +67,13 @@ export const PullModal: React.FC<PullModalProps> = ({
 
     try {
       const res = await onPull(projectPath)
+      if (!mountedRef.current) return
       setPullResult(res)
       if (res.success) {
-        window.setTimeout(() => onClose(), 1800)
+        scheduleClose()
       }
     } catch (err: any) {
+      if (!mountedRef.current) return
       setPullResult({
         success: false,
         error: {
@@ -65,12 +84,21 @@ export const PullModal: React.FC<PullModalProps> = ({
         },
       })
     } finally {
-      setIsPulling(false)
+      if (mountedRef.current) setIsPulling(false)
     }
-  }, [onPull, projectPath, onClose])
+  }, [onPull, projectPath, scheduleClose])
+
+  // onClose inline bir fonksiyon olduğu için her App render'ında değişebilir.
+  // Effect'in yeniden çalışıp aynı pull'u iki kez başlatmasını önlemek için
+  // güncel callback'i ref üzerinden kullan.
+  const executePullRef = useRef(executePull)
+  useEffect(() => {
+    executePullRef.current = executePull
+  }, [executePull])
 
   // Modal açıldığında sıfırla ve yeni commitleri yükle
   useEffect(() => {
+    clearCloseTimer()
     if (!isOpen) return
 
     setIsPulling(false)
@@ -79,7 +107,7 @@ export const PullModal: React.FC<PullModalProps> = ({
     setIncomingCommits([])
 
     if (autoStart) {
-      executePull()
+      executePullRef.current()
       return
     }
 
@@ -105,12 +133,23 @@ export const PullModal: React.FC<PullModalProps> = ({
     return () => {
       cancelled = true
     }
-  }, [isOpen, projectPath, autoStart, executePull])
+  }, [isOpen, projectPath, autoStart, clearCloseTimer])
+
+  // Modal kapanırken/başka projeye geçerken bekleyen otomatik kapatma zamanlayıcısını
+  // temizle ve devam eden isteğin unmounted bileşene state yazmasını engelle.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearCloseTimer()
+    }
+  }, [clearCloseTimer])
 
   const handleClose = useCallback(() => {
     if (isPulling) return
+    clearCloseTimer()
     onClose()
-  }, [isPulling, onClose])
+  }, [isPulling, onClose, clearCloseTimer])
 
   // ESC tuşu ile kapatma
   useEffect(() => {
