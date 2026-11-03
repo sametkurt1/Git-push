@@ -47,6 +47,13 @@ func NewClient() *Client {
 	}
 }
 
+// ClearCache flushes the in-memory repository cache.
+func (c *Client) ClearCache() {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.repoCache = make(map[string]repoCacheEntry)
+}
+
 func (c *Client) buildRequest(ctx context.Context, method, endpoint, token string, body io.Reader) (*http.Request, error) {
 	reqURL := fmt.Sprintf("%s%s", c.baseURL, endpoint)
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
@@ -199,7 +206,7 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 				cloneURL:  payload.CloneURL,
 				isPrivate: payload.Private,
 				isEmpty:   payload.Size == 0,
-				expiresAt: time.Now().Add(5 * time.Minute),
+				expiresAt: time.Now().Add(30 * time.Second),
 			}
 			c.cacheMu.Unlock()
 			return result
@@ -211,7 +218,7 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 		c.cacheMu.Lock()
 		c.repoCache[cacheKey] = repoCacheEntry{
 			exists:    &f,
-			expiresAt: time.Now().Add(3 * time.Minute),
+			expiresAt: time.Now().Add(10 * time.Second),
 		}
 		c.cacheMu.Unlock()
 		return &RepoCheckResult{Exists: &f}

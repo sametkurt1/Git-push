@@ -163,41 +163,47 @@ func (s *Scanner) ScanSingleProject(
 	// Oversized files check (>100MB)
 	project.OversizedFiles = s.gitService.CheckOversizedFiles(cleanPath, git.DefaultFileLimitBytes)
 
-	// Verify GitHub remote status if credentials are present
-	if refreshRemote && currentUser != nil && token != "" {
+	// Verify GitHub remote status if credentials are present or remote is configured
+	if refreshRemote && (token != "" || project.HasRemote) {
 		owner := project.GitHubOwner
 		repo := project.GitHubRepo
-		if owner == "" {
+		if owner == "" && currentUser != nil {
 			owner = currentUser.Login
 		}
 		if repo == "" {
 			repo = cleanRepoName
 		}
 
-		res := s.githubClient.CheckRepoExists(ctx, token, owner, repo)
-		project.GitHubExists = res.Exists
-		project.GitHubHTMLURL = res.HTMLURL
-		project.IsRemoteEmpty = res.IsEmpty
+		if owner != "" && repo != "" {
+			res := s.githubClient.CheckRepoExists(ctx, token, owner, repo)
+			project.GitHubExists = res.Exists
+			project.GitHubHTMLURL = res.HTMLURL
+			project.IsRemoteEmpty = res.IsEmpty
 
-		if !project.HasRemote {
-			project.GitHubMatchStatus = models.MatchNoRemote
-		} else if res.Exists != nil && *res.Exists {
-			if strings.EqualFold(owner, currentUser.Login) {
-				project.GitHubMatchStatus = models.MatchMatched
+			if !project.HasRemote {
+				project.GitHubMatchStatus = models.MatchNoRemote
+			} else if res.Exists != nil && *res.Exists {
+				if currentUser != nil && strings.EqualFold(owner, currentUser.Login) {
+					project.GitHubMatchStatus = models.MatchMatched
+				} else {
+					project.GitHubMatchStatus = models.MatchDifferentRemote
+				}
+			} else if res.Exists != nil && !*res.Exists {
+				project.GitHubMatchStatus = models.MatchNotOnGitHub
 			} else {
-				project.GitHubMatchStatus = models.MatchDifferentRemote
+				project.GitHubMatchStatus = models.MatchUnverified
 			}
-		} else if res.Exists != nil && !*res.Exists {
-			project.GitHubMatchStatus = models.MatchNotOnGitHub
-		} else {
-			project.GitHubMatchStatus = models.MatchUnverified
+		} else if !project.HasRemote {
+			project.GitHubMatchStatus = models.MatchNoRemote
 		}
 	} else if !project.HasRemote {
 		project.GitHubMatchStatus = models.MatchNoRemote
 	}
 
 	// Determine final project status
-	if project.ChangesCount > 0 {
+	if project.GitHubMatchStatus == models.MatchNotOnGitHub || (project.GitHubExists != nil && !*project.GitHubExists) {
+		project.Status = models.StatusNotOnGitHub
+	} else if project.ChangesCount > 0 {
 		project.Status = models.StatusHasChanges
 	} else if project.AheadCount > 0 && project.BehindCount > 0 {
 		project.Status = models.StatusDiverged
@@ -207,8 +213,6 @@ func (s *Scanner) ScanSingleProject(
 		project.Status = models.StatusBehind
 	} else if !project.HasRemote {
 		project.Status = models.StatusNoRemote
-	} else if project.GitHubMatchStatus == models.MatchNotOnGitHub {
-		project.Status = models.StatusNotOnGitHub
 	} else {
 		project.Status = models.StatusClean
 	}

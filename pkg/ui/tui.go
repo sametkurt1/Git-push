@@ -173,11 +173,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil && msg.user != nil {
 			m.currentUser = msg.user
 			m.statusText = fmt.Sprintf("Logged in as @%s (%d repos)", msg.user.Login, msg.user.PublicRepos+msg.user.TotalPrivateRepos)
+			m.githubClient.ClearCache()
+			return m, m.scanProjectsCmd(m.currentDir, true)
 		} else {
 			m.currentUser = nil
 			m.statusText = "GitHub token invalid or unverified"
+			return m, m.scanProjectsCmd(m.currentDir, true)
 		}
-		return m, nil
 
 	case scanResultMsg:
 		m.mode = modeNormal
@@ -232,8 +234,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				s := m.configMgr.GetSettings()
 				s.GitHubToken = tok
 				_ = m.configMgr.SaveSettings(s)
-				m.mode = modeNormal
-				m.statusText = "Token updated. Verifying..."
+				m.mode = modeActionBusy
+				m.statusText = "Token updated. Verifying with GitHub..."
+				m.githubClient.ClearCache()
 				return m, m.verifyTokenCmd(tok)
 
 			case tea.KeyEsc:
@@ -287,8 +290,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "s", "r":
 				m.mode = modeActionBusy
-				m.statusText = "Rescanning repositories..."
+				m.statusText = "Rescanning repositories (live GitHub check)..."
+				m.githubClient.ClearCache()
 				return m, m.scanProjectsCmd(m.currentDir, true)
+
+			case "c":
+				proj := m.getSelectedProject()
+				if proj == nil {
+					return m, nil
+				}
+				m.mode = modeActionBusy
+				m.statusText = fmt.Sprintf("Creating '%s' on GitHub and pushing...", proj.GitHubRepo)
+				return m, m.executeCreateRepoCmd(proj)
 
 			case "p":
 				proj := m.getSelectedProject()
@@ -378,13 +391,35 @@ func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		// Stage changes if any
-		if proj.ChangesCount > 0 {
-			if err := m.gitService.Add(ctx, proj.Path, "-A"); err != nil {
-				return actionResultMsg{success: false, message: fmt.Sprintf("git add failed: %v", err)}
+		// 1. Check if repo is missing on GitHub
+		if proj.GitHubExists != nil && !*proj.GitHubExists {
+			return actionResultMsg{
+				success: false,
+				message: fmt.Sprintf("Repository '%s' not found on GitHub (deleted or doesn't exist). Press 'c' to create it on GitHub and push.", proj.GitHubRepo),
 			}
+		}
+
+		// 2. ALWAYS stage all changes in working tree right now
+		if err := m.gitService.Add(ctx, proj.Path, "-A"); err != nil {
+			return actionResultMsg{success: false, message: fmt.Sprintf("git add failed: %v", err)}
+		}
+
+		// 3. Check porcelain status to see if anything was staged
+		statusV2, err := m.gitService.GetStatusV2(ctx, proj.Path)
+		hasStaged := false
+		if err == nil && statusV2 != nil {
+			for _, f := range statusV2.Files {
+				if f.Staged {
+					hasStaged = true
+					break
+				}
+			}
+		}
+
+		// 4. Commit if there are staged changes
+		if hasStaged {
 			if err := m.gitService.Commit(ctx, proj.Path, commitMsg); err != nil {
-				// Commit might be empty if already committed
+				return actionResultMsg{success: false, message: fmt.Sprintf("git commit failed: %v", err)}
 			}
 		}
 
@@ -393,14 +428,74 @@ func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
 			userLogin = m.currentUser.Login
 		}
 
-		err := m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		err = m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
 		if err != nil {
 			m.configMgr.LogActivity("push", proj.Path, proj.Name, "failed", err.Error())
-			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err)}
+			errMsg := err.Error()
+			if strings.Contains(strings.ToLower(errMsg), "repository not found") || strings.Contains(strings.ToLower(errMsg), "not found") {
+				errMsg = "Repository not found on GitHub (deleted or not created). Press 'c' to create it."
+			}
+			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %s", errMsg)}
 		}
 
 		m.configMgr.LogActivity("push", proj.Path, proj.Name, "success", commitMsg)
 		return actionResultMsg{success: true, message: fmt.Sprintf("Pushed '%s' successfully!", proj.Name)}
+	}
+}
+
+func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		if strings.TrimSpace(m.token) == "" {
+			return actionResultMsg{success: false, message: "GitHub Personal Access Token required. Press 't' to enter token."}
+		}
+
+		repoName := proj.GitHubRepo
+		if repoName == "" {
+			repoName = m.gitService.SanitizeRepoName(proj.Name)
+		}
+
+		// 1. Create on GitHub
+		repo, err := m.githubClient.CreateRepository(ctx, m.token, github.CreateRepoRequest{
+			Name:     repoName,
+			Private:  true,
+			AutoInit: false,
+		})
+		if err != nil {
+			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Failed to create GitHub repo: %v", err)}
+		}
+
+		// 2. Ensure Git initialized
+		if !proj.IsGitRepo {
+			if err := m.gitService.InitRepo(ctx, proj.Path); err != nil {
+				return actionResultMsg{success: false, message: fmt.Sprintf("git init failed: %v", err)}
+			}
+			_ = m.gitService.CreateGitIgnore(proj.Path, proj.TechStack)
+		}
+
+		// 3. Connect remote URL
+		_ = m.gitService.AddRemote(ctx, proj.Path, "origin", repo.CloneURL)
+
+		// 4. Stage and commit all files
+		_ = m.gitService.Add(ctx, proj.Path, "-A")
+		_ = m.gitService.Commit(ctx, proj.Path, "Initial commit via GitHub Push Manager")
+
+		// 5. Push to newly created repository
+		userLogin := ""
+		if m.currentUser != nil {
+			userLogin = m.currentUser.Login
+		}
+		err = m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		if err != nil {
+			return actionResultMsg{success: false, message: fmt.Sprintf("Repo created on GitHub, but initial push failed: %v", err)}
+		}
+
+		m.githubClient.ClearCache()
+		m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "success", repo.HTMLURL)
+		return actionResultMsg{success: true, message: fmt.Sprintf("Created '%s' on GitHub & pushed code successfully!", repo.FullName)}
 	}
 }
 
@@ -499,7 +594,7 @@ func (m Model) View() string {
 	}
 
 	// 4. Keyboard Shortcuts Footer
-	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [g] Protect Secrets  [i] Init Git  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [c] Create on GitHub  [g] Protect Secrets  [i] Init Git  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
 	sb.WriteString(shortcuts)
 
 	return sb.String()
@@ -518,6 +613,9 @@ func (m Model) renderProjectList(width int) string {
 
 		if len(p.SensitiveFilesFound) > 0 {
 			symbol = "⚠"
+			statusCol = warnStyle
+		} else if p.GitHubMatchStatus == models.MatchNotOnGitHub || (p.GitHubExists != nil && !*p.GitHubExists) {
+			symbol = "✖"
 			statusCol = warnStyle
 		} else if !p.IsGitRepo {
 			symbol = "○"
@@ -580,6 +678,16 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString(warnStyle.Render("No remote connected") + "\n")
 	}
 
+	// Live GitHub Verification Status
+	if proj.GitHubExists != nil && !*proj.GitHubExists {
+		sb.WriteString(warnStyle.Render("GitHub: ❌ REPOSITORY NOT FOUND ON GITHUB (Deleted or not created)") + "\n")
+		sb.WriteString(infoStyle.Render("  💡 Press 'c' to create repo on GitHub and push code!\n"))
+	} else if proj.GitHubExists != nil && *proj.GitHubExists {
+		sb.WriteString(successStyle.Render("GitHub: ✔ Repository verified on GitHub") + "\n")
+	} else if proj.HasRemote {
+		sb.WriteString(subtleStyle.Render("GitHub: ❓ Status unverified (Press 's' to refresh check)") + "\n")
+	}
+
 	// Sensitive Files Shield Alert
 	if len(proj.SensitiveFilesFound) > 0 {
 		sb.WriteString("\n" + warnStyle.Render(fmt.Sprintf("🛡 SECRET LEAK ALERT: %d sensitive file(s) unignored!", len(proj.SensitiveFilesFound))) + "\n")
@@ -636,6 +744,8 @@ func formatStatus(st models.ProjectStatus) string {
 		return warnStyle.Render("No Remote")
 	case models.StatusNotGit:
 		return subtleStyle.Render("Not Git")
+	case models.StatusNotOnGitHub:
+		return warnStyle.Render("Deleted / Not on GitHub")
 	default:
 		return string(st)
 	}
