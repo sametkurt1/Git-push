@@ -58,6 +58,15 @@ type tokenVerifiedMsg struct {
 	err  error
 }
 
+type cloneStreamMsg struct {
+	repoName string
+	status   string // "started", "progress", "success", "error", "info"
+	message  string
+	err      error
+	done     bool
+	summary  string
+}
+
 // Model defines the Bubble Tea interactive state.
 type Model struct {
 	gitService   *git.Service
@@ -78,6 +87,12 @@ type Model struct {
 	token      string
 	width      int
 	height     int
+
+	// Two-Way Sync / Clone Missing state
+	isCloningSync   bool
+	showSyncLogs    bool
+	syncLogs        []string
+	cloneStreamChan chan cloneStreamMsg
 }
 
 // NewModel instantiates the UI state model.
@@ -204,6 +219,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Refresh project list after action
 		return m, m.scanProjectsCmd(m.currentDir, false)
 
+	case cloneStreamMsg:
+		if msg.message != "" {
+			timestamp := time.Now().Format("15:04:05")
+			var symbol string
+			switch msg.status {
+			case "success":
+				symbol = "✔"
+			case "error":
+				symbol = "✖"
+			case "started":
+				symbol = "▸"
+			default:
+				symbol = "•"
+			}
+			logLine := fmt.Sprintf("[%s] %s %s", timestamp, symbol, msg.message)
+			m.syncLogs = append(m.syncLogs, logLine)
+			if len(m.syncLogs) > 100 {
+				m.syncLogs = m.syncLogs[len(m.syncLogs)-100:]
+			}
+			m.statusText = msg.message
+		}
+
+		if msg.done {
+			m.isCloningSync = false
+			m.mode = modeNormal
+			if msg.summary != "" {
+				m.statusText = successStyle.Render("✔ " + msg.summary)
+			}
+			// Automatically refresh project list so newly cloned repos appear immediately
+			return m, m.scanProjectsCmd(m.currentDir, false)
+		}
+
+		return m, waitForCloneStream(m.cloneStreamChan)
+
 	case tea.KeyMsg:
 		switch m.mode {
 		case modeInputCommit:
@@ -270,7 +319,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 
 		case modeActionBusy:
-			// Ignore keys while busy
+			// Allow quitting with q or Ctrl+C even while busy
+			if msg.String() == "q" || msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
 			return m, nil
 
 		default:
@@ -278,15 +330,68 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "q", "ctrl+c":
 				return m, tea.Quit
 
+			case "esc":
+				if m.showSyncLogs && !m.isCloningSync {
+					m.showSyncLogs = false
+					return m, nil
+				}
+
 			case "up", "k":
+				if m.showSyncLogs && !m.isCloningSync {
+					m.showSyncLogs = false
+				}
 				if m.selectedIndex > 0 {
 					m.selectedIndex--
 				}
 
 			case "down", "j":
+				if m.showSyncLogs && !m.isCloningSync {
+					m.showSyncLogs = false
+				}
 				if m.selectedIndex < len(m.projects)-1 {
 					m.selectedIndex++
 				}
+
+			case "m":
+				if strings.TrimSpace(m.token) == "" {
+					m.statusText = warnStyle.Render("GitHub Personal Access Token required to clone missing repos. Press 't' to enter token.")
+					return m, nil
+				}
+				if m.isCloningSync {
+					return m, nil
+				}
+				m.isCloningSync = true
+				m.showSyncLogs = true
+				m.mode = modeActionBusy
+				m.syncLogs = []string{
+					fmt.Sprintf("[%s] Initializing Download / Clone Missing Repositories...", time.Now().Format("15:04:05")),
+				}
+				m.statusText = "Checking GitHub for missing repositories..."
+				ch := make(chan cloneStreamMsg, 100)
+				m.cloneStreamChan = ch
+				go m.runCloneMissingWorker(ch)
+				return m, waitForCloneStream(ch)
+
+			case "y":
+				// Full Two-Way Sync action
+				if strings.TrimSpace(m.token) == "" {
+					m.statusText = warnStyle.Render("GitHub Personal Access Token required for Full Sync. Press 't' to enter token.")
+					return m, nil
+				}
+				if m.isCloningSync {
+					return m, nil
+				}
+				m.isCloningSync = true
+				m.showSyncLogs = true
+				m.mode = modeActionBusy
+				m.syncLogs = []string{
+					fmt.Sprintf("[%s] Starting Full Two-Way Sync...", time.Now().Format("15:04:05")),
+				}
+				m.statusText = "Starting Full Sync..."
+				ch := make(chan cloneStreamMsg, 100)
+				m.cloneStreamChan = ch
+				go m.runCloneMissingWorker(ch)
+				return m, waitForCloneStream(ch)
 
 			case "s", "r":
 				m.mode = modeActionBusy
@@ -594,7 +699,7 @@ func (m Model) View() string {
 	}
 
 	// 4. Keyboard Shortcuts Footer
-	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [c] Create on GitHub  [g] Protect Secrets  [i] Init Git  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
 	sb.WriteString(shortcuts)
 
 	return sb.String()
@@ -648,9 +753,13 @@ func (m Model) renderProjectList(width int) string {
 }
 
 func (m Model) renderProjectDetails(width int) string {
+	if m.isCloningSync || m.showSyncLogs {
+		return m.renderSyncLogs(width)
+	}
+
 	proj := m.getSelectedProject()
 	if proj == nil {
-		return boxBorder.Width(width).Render("Select a repository to view details.")
+		return boxBorder.Width(width).Render("Select a repository to view details.\nPress 'm' to clone missing repos from GitHub.")
 	}
 
 	var sb strings.Builder
@@ -763,4 +872,146 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (m Model) renderSyncLogs(width int) string {
+	var sb strings.Builder
+	title := titleStyle.Render("📥 DOWNLOAD / CLONE MISSING REPOSITORIES (Two-Way Sync)")
+	sb.WriteString(title + "\n")
+	sb.WriteString(subtleStyle.Render(fmt.Sprintf("Target: %s  |  Workers: 3 parallel", m.currentDir)) + "\n\n")
+
+	if m.isCloningSync {
+		sb.WriteString(fmt.Sprintf("%s %s\n\n", m.spinner.View(), infoStyle.Render(m.statusText)))
+	} else {
+		sb.WriteString(successStyle.Render("✔ Sync Activity Complete.") + " " + subtleStyle.Render("[Esc or ↑/↓ to view project details]") + "\n\n")
+	}
+
+	sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Render("Real-Time Activity Stream:") + "\n")
+	sb.WriteString(subtleStyle.Render("----------------------------------------------------------------------") + "\n")
+
+	if len(m.syncLogs) == 0 {
+		sb.WriteString(subtleStyle.Render("No sync activity yet. Press 'm' to clone missing repos from GitHub.") + "\n")
+	} else {
+		maxLines := 14
+		start := 0
+		if len(m.syncLogs) > maxLines {
+			start = len(m.syncLogs) - maxLines
+		}
+		for _, line := range m.syncLogs[start:] {
+			styledLine := normalStyle.Render(line)
+			if strings.Contains(line, "✔") {
+				styledLine = successStyle.Render(line)
+			} else if strings.Contains(line, "✖") {
+				styledLine = warnStyle.Render(line)
+			} else if strings.Contains(line, "▸") {
+				styledLine = lipgloss.NewStyle().Foreground(lipgloss.Color("#F1FA8C")).Render(line)
+			} else if strings.Contains(line, "info") || strings.Contains(line, "Identified") || strings.Contains(line, "Found") {
+				styledLine = infoStyle.Render(line)
+			}
+			sb.WriteString(styledLine + "\n")
+		}
+	}
+
+	box := boxBorder
+	if m.isCloningSync {
+		box = activeBox
+	}
+	return box.Width(width).Render(sb.String())
+}
+
+func waitForCloneStream(ch <-chan cloneStreamMsg) tea.Cmd {
+	return func() tea.Msg {
+		if ch == nil {
+			return cloneStreamMsg{done: true}
+		}
+		msg, ok := <-ch
+		if !ok {
+			return cloneStreamMsg{done: true}
+		}
+		return msg
+	}
+}
+
+func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
+	defer close(ch)
+
+	ch <- cloneStreamMsg{
+		status:  "info",
+		message: "Fetching complete repository list from GitHub (handling API pagination)...",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+
+	missing, err := m.scanner.FindMissingRepos(ctx, m.currentDir, m.token)
+	if err != nil {
+		ch <- cloneStreamMsg{
+			status:  "error",
+			message: fmt.Sprintf("Failed to fetch remote repositories: %v", err),
+			err:     err,
+			done:    true,
+			summary: fmt.Sprintf("Failed: %v", err),
+		}
+		return
+	}
+
+	if len(missing) == 0 {
+		ch <- cloneStreamMsg{
+			status:  "info",
+			message: "No missing repositories found. All remote repositories exist locally!",
+			done:    true,
+			summary: "All GitHub repositories exist locally (0 missing)",
+		}
+		return
+	}
+
+	ch <- cloneStreamMsg{
+		status:  "info",
+		message: fmt.Sprintf("Found %d missing repositories. Starting concurrent clone workers...", len(missing)),
+	}
+
+	for _, r := range missing {
+		ch <- cloneStreamMsg{
+			status:  "info",
+			message: fmt.Sprintf("Queued: %s (%s)", r.Name, r.CloneURL),
+		}
+	}
+
+	userLogin := ""
+	if m.currentUser != nil {
+		userLogin = m.currentUser.Login
+	}
+
+	results := m.scanner.CloneMissingRepos(ctx, m.currentDir, missing, m.token, userLogin, 3, func(repoName, status, message string, pct int, err error) {
+		ch <- cloneStreamMsg{
+			repoName: repoName,
+			status:   status,
+			message:  message,
+			err:      err,
+		}
+	})
+
+	succeeded := 0
+	failed := 0
+	for _, res := range results {
+		if res.Success {
+			succeeded++
+			m.configMgr.LogActivity("clone", res.Path, res.RepoName, "success", "Cloned via Two-Way Sync")
+		} else {
+			failed++
+			errMsg := "unknown error"
+			if res.Error != nil {
+				errMsg = res.Error.Error()
+			}
+			m.configMgr.LogActivity("clone", res.Path, res.RepoName, "failed", errMsg)
+		}
+	}
+
+	summary := fmt.Sprintf("Cloned %d missing repositories (%d succeeded, %d failed)", len(missing), succeeded, failed)
+	ch <- cloneStreamMsg{
+		status:  "info",
+		message: summary,
+		done:    true,
+		summary: summary,
+	}
 }

@@ -104,3 +104,27 @@ func TestDetectTechStack(t *testing.T) {
 		t.Errorf("expected StackGo, got %v", stack)
 	}
 }
+
+func TestBuildAuthCloneURL(t *testing.T) {
+	svc := NewService("")
+
+	raw := "https://github.com/samet/my-repo.git"
+	token := "ghp_1234567890abcdef"
+	authURL := svc.BuildAuthCloneURL(raw, token, "samet")
+
+	expected := "https://samet:ghp_1234567890abcdef@github.com/samet/my-repo.git"
+	if authURL != expected {
+		t.Errorf("BuildAuthCloneURL = %q; want %q", authURL, expected)
+	}
+
+	clean := svc.SanitizeCloneURL(authURL)
+	if clean != raw {
+		t.Errorf("SanitizeCloneURL = %q; want %q", clean, raw)
+	}
+
+	// Sanitizing output must scrub the embedded token
+	scrubbed := svc.SanitizeOutput(authURL)
+	if scrubbed != "https://***@github.com/samet/my-repo.git" {
+		t.Errorf("SanitizeOutput = %q; want https://***@github.com/samet/my-repo.git", scrubbed)
+	}
+}

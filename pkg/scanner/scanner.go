@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -356,4 +357,156 @@ func parseRemoteURL(remoteURL string) (string, string) {
 	}
 
 	return "", ""
+}
+
+// FilterMissingRepos identifies remote repositories that do not have a corresponding subfolder
+// inside the target directory.
+func (s *Scanner) FilterMissingRepos(rootDir string, remoteRepos []models.RemoteRepo) []models.RemoteRepo {
+	cleanRoot := filepath.Clean(rootDir)
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		// If rootDir doesn't exist yet, all remoteRepos are missing
+		return remoteRepos
+	}
+
+	localDirs := make(map[string]bool)
+	for _, e := range entries {
+		if e.IsDir() {
+			localDirs[strings.ToLower(e.Name())] = true
+		}
+	}
+
+	var missing []models.RemoteRepo
+	for _, repo := range remoteRepos {
+		name := strings.TrimSpace(repo.Name)
+		if name == "" {
+			continue
+		}
+		// Compare remote repo name against local subfolders (case-insensitive for OS safety)
+		if !localDirs[strings.ToLower(name)] {
+			targetPath := filepath.Join(cleanRoot, name)
+			if fi, err := os.Stat(targetPath); os.IsNotExist(err) || (err == nil && !fi.IsDir()) {
+				missing = append(missing, repo)
+			}
+		}
+	}
+	return missing
+}
+
+// FindMissingRepos fetches all repositories owned by the user from GitHub API
+// and identifies those missing from rootDir.
+func (s *Scanner) FindMissingRepos(ctx context.Context, rootDir string, token string) ([]models.RemoteRepo, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("GitHub token is required to fetch remote repositories")
+	}
+
+	remoteRepos, err := s.githubClient.ListUserRepos(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch GitHub repositories: %w", err)
+	}
+
+	return s.FilterMissingRepos(rootDir, remoteRepos), nil
+}
+
+// CloneProgressCallback receives real-time progress events for repository clones.
+type CloneProgressCallback func(repoName, status, message string, percent int, err error)
+
+// CloneResult captures the outcome of an individual repository clone.
+type CloneResult struct {
+	RepoName string
+	Path     string
+	Success  bool
+	Error    error
+}
+
+// CloneMissingRepos clones missing repositories into rootDir concurrently with a worker limit (e.g. 3-5 workers).
+func (s *Scanner) CloneMissingRepos(
+	ctx context.Context,
+	rootDir string,
+	missingRepos []models.RemoteRepo,
+	token string,
+	username string,
+	concurrency int,
+	onProgress CloneProgressCallback,
+) []CloneResult {
+	if concurrency <= 0 {
+		concurrency = 3
+	}
+
+	cleanRoot := filepath.Clean(rootDir)
+	_ = os.MkdirAll(cleanRoot, 0755)
+
+	results := make([]CloneResult, len(missingRepos))
+	if len(missingRepos) == 0 {
+		return results
+	}
+
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+
+	for i, repo := range missingRepos {
+		wg.Add(1)
+		go func(idx int, r models.RemoteRepo) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = CloneResult{
+					RepoName: r.Name,
+					Path:     filepath.Join(cleanRoot, r.Name),
+					Success:  false,
+					Error:    ctx.Err(),
+				}
+				if onProgress != nil {
+					onProgress(r.Name, "error", fmt.Sprintf("Cancelled clone [%s]: %v", r.Name, ctx.Err()), 0, ctx.Err())
+				}
+				return
+			}
+
+			targetDir := filepath.Join(cleanRoot, r.Name)
+			if onProgress != nil {
+				onProgress(r.Name, "started", fmt.Sprintf("Cloning [%s]...", r.Name), 0, nil)
+			}
+
+			cloneURL := r.CloneURL
+			if cloneURL == "" {
+				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", r.Owner, r.Name)
+			}
+
+			// Individual repo clone timeout (5 minutes per repo)
+			cloneCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+
+			err := s.gitService.Clone(cloneCtx, cloneURL, targetDir, token, username, func(msg string, pct int) {
+				if onProgress != nil {
+					onProgress(r.Name, "progress", fmt.Sprintf("Cloning [%s]: %s", r.Name, msg), pct, nil)
+				}
+			})
+
+			if err != nil {
+				results[idx] = CloneResult{
+					RepoName: r.Name,
+					Path:     targetDir,
+					Success:  false,
+					Error:    err,
+				}
+				if onProgress != nil {
+					onProgress(r.Name, "error", fmt.Sprintf("Failed to clone [%s]: %v", r.Name, err), 0, err)
+				}
+			} else {
+				results[idx] = CloneResult{
+					RepoName: r.Name,
+					Path:     targetDir,
+					Success:  true,
+				}
+				if onProgress != nil {
+					onProgress(r.Name, "success", fmt.Sprintf("Successfully cloned [%s]", r.Name), 100, nil)
+				}
+			}
+		}(i, repo)
+	}
+
+	wg.Wait()
+	return results
 }

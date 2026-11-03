@@ -54,6 +54,11 @@ func (c *Client) ClearCache() {
 	c.repoCache = make(map[string]repoCacheEntry)
 }
 
+// SetBaseURL overrides the GitHub API base URL (useful for testing).
+func (c *Client) SetBaseURL(url string) {
+	c.baseURL = strings.TrimRight(url, "/")
+}
+
 func (c *Client) buildRequest(ctx context.Context, method, endpoint, token string, body io.Reader) (*http.Request, error) {
 	reqURL := fmt.Sprintf("%s%s", c.baseURL, endpoint)
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
@@ -314,61 +319,100 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 	}, nil
 }
 
-// ListUserRepos fetches up to 100 repositories owned or collaborated by the user.
+// ListUserRepos fetches all repositories owned by the user (both public and private),
+// handling GitHub API pagination properly so no repositories are missed if the count exceeds 100.
 func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.RemoteRepo, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token required")
 	}
 
-	req, err := c.buildRequest(ctx, http.MethodGet, "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator", token, nil)
-	if err != nil {
-		return nil, err
-	}
+	var allRepos []models.RemoteRepo
+	page := 1
+	perPage := 100
 
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to list repos (status %d)", res.StatusCode)
-	}
-
-	var rawList []struct {
-		ID            int64  `json:"id"`
-		Name          string `json:"name"`
-		FullName      string `json:"full_name"`
-		HTMLURL       string `json:"html_url"`
-		CloneURL      string `json:"clone_url"`
-		SSHURL        string `json:"ssh_url"`
-		Private       bool   `json:"private"`
-		Fork          bool   `json:"fork"`
-		DefaultBranch string `json:"default_branch"`
-		Size          int    `json:"size"`
-	}
-
-	if err := json.NewDecoder(res.Body).Decode(&rawList); err != nil {
-		return nil, err
-	}
-
-	repos := make([]models.RemoteRepo, len(rawList))
-	for i, r := range rawList {
-		repos[i] = models.RemoteRepo{
-			ID:            r.ID,
-			Name:          r.Name,
-			FullName:      r.FullName,
-			HTMLURL:       r.HTMLURL,
-			CloneURL:      r.CloneURL,
-			SSHURL:        r.SSHURL,
-			Private:       r.Private,
-			Fork:          r.Fork,
-			DefaultBranch: r.DefaultBranch,
-			Size:          r.Size,
+	for {
+		endpoint := fmt.Sprintf("/user/repos?per_page=%d&page=%d&affiliation=owner&sort=updated", perPage, page)
+		req, err := c.buildRequest(ctx, http.MethodGet, endpoint, token, nil)
+		if err != nil {
+			return nil, err
 		}
+
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if res.StatusCode != http.StatusOK {
+			res.Body.Close()
+			return nil, fmt.Errorf("failed to list repos (status %d)", res.StatusCode)
+		}
+
+		var rawList []struct {
+			ID       int64  `json:"id"`
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			Owner    struct {
+				Login string `json:"login"`
+			} `json:"owner"`
+			HTMLURL       string `json:"html_url"`
+			CloneURL      string `json:"clone_url"`
+			SSHURL        string `json:"ssh_url"`
+			Private       bool   `json:"private"`
+			Fork          bool   `json:"fork"`
+			DefaultBranch string `json:"default_branch"`
+			Size          int    `json:"size"`
+		}
+
+		decodeErr := json.NewDecoder(res.Body).Decode(&rawList)
+		linkHeader := res.Header.Get("Link")
+		res.Body.Close()
+
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+
+		if len(rawList) == 0 {
+			break
+		}
+
+		for _, r := range rawList {
+			ownerLogin := r.Owner.Login
+			if ownerLogin == "" && strings.Contains(r.FullName, "/") {
+				parts := strings.Split(r.FullName, "/")
+				ownerLogin = parts[0]
+			}
+			allRepos = append(allRepos, models.RemoteRepo{
+				ID:            r.ID,
+				Name:          r.Name,
+				FullName:      r.FullName,
+				Owner:         ownerLogin,
+				HTMLURL:       r.HTMLURL,
+				CloneURL:      r.CloneURL,
+				SSHURL:        r.SSHURL,
+				Private:       r.Private,
+				Fork:          r.Fork,
+				DefaultBranch: r.DefaultBranch,
+				Size:          r.Size,
+			})
+		}
+
+		// Termination check:
+		// 1. If returned fewer items than perPage, reached the last page.
+		// 2. If Link header present and doesn't contain rel="next", reached the end.
+		// 3. Safety cap at page 100 (10,000 repos).
+		if len(rawList) < perPage {
+			break
+		}
+		if linkHeader != "" && !strings.Contains(linkHeader, `rel="next"`) {
+			break
+		}
+		if page >= 100 {
+			break
+		}
+		page++
 	}
 
-	return repos, nil
+	return allRepos, nil
 }
 
 // CreateRelease creates a release in the specified repository.

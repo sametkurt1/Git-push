@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,9 @@ const (
 var (
 	tokenRegexes = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)https?://[^\s/@]+@github\.com`),
+		regexp.MustCompile(`(?i)https?://[^:\s]+:[^@\s]+@github\.com`),
 		regexp.MustCompile(`x-access-token:[^@\s"']+@`),
+		regexp.MustCompile(`(?i)AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+`),
 		regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
 		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{10,}`),
 	}
@@ -81,6 +84,9 @@ func (s *Service) SanitizeOutput(text string) string {
 					return match[:4] + "***"
 				}
 				return "***"
+			}
+			if strings.HasPrefix(strings.ToLower(match), "authorization") {
+				return "AUTHORIZATION: basic ***"
 			}
 			return "https://***@github.com"
 		})
@@ -780,6 +786,7 @@ func (s *Service) SanitizeRepoName(name string) string {
 
 // InitRepo initializes a new Git repository and sets the default branch to 'main'.
 func (s *Service) InitRepo(ctx context.Context, projectPath string) error {
+	_ = os.MkdirAll(projectPath, 0755)
 	_, _, err := s.Exec(ctx, projectPath, []string{"init"}, nil)
 	if err != nil {
 		return err
@@ -937,6 +944,41 @@ func (s *Service) Pull(
 	return err
 }
 
+// SanitizeCloneURL removes embedded credentials from an HTTPS URL.
+func (s *Service) SanitizeCloneURL(rawURL string) string {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+// BuildAuthCloneURL embeds authentication into an HTTPS clone URL safely in memory.
+func (s *Service) BuildAuthCloneURL(rawURL, token, username string) string {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return rawURL
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return rawURL
+	}
+	if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
+		return rawURL
+	}
+	user := strings.TrimSpace(username)
+	if user == "" {
+		user = "x-access-token"
+	}
+	u.User = url.UserPassword(user, tok)
+	return u.String()
+}
+
 // Clone clones an authenticated repository into targetDir.
 func (s *Service) Clone(
 	ctx context.Context,
@@ -946,8 +988,23 @@ func (s *Service) Clone(
 	username string,
 	onProgress func(message string, percent int),
 ) error {
+	if strings.TrimSpace(cloneURL) == "" {
+		return fmt.Errorf("clone URL cannot be empty")
+	}
+	cleanDir := filepath.Clean(targetDir)
+	parent := filepath.Dir(cleanDir)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return fmt.Errorf("failed to create directory: %w", err)
+	}
+
+	cleanURL := s.SanitizeCloneURL(cloneURL)
+	execCloneURL := cloneURL
+	if token != "" && strings.HasPrefix(strings.ToLower(cloneURL), "http") {
+		execCloneURL = s.BuildAuthCloneURL(cloneURL, token, username)
+	}
+
 	authArgs := s.BuildAuthArgs(token, username)
-	cloneArgs := append(authArgs, "clone", "--progress", cloneURL, targetDir)
+	cloneArgs := append(authArgs, "clone", "--progress", execCloneURL, cleanDir)
 
 	opts := &ExecOptions{
 		Timeout: NetworkTimeout,
@@ -967,7 +1024,12 @@ func (s *Service) Clone(
 		},
 	}
 
-	parent := filepath.Dir(targetDir)
 	_, _, err := s.Exec(ctx, parent, cloneArgs, opts)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Reset origin remote in .git/config to the clean URL so no in-memory credentials remain stored on disk
+	_ = s.AddRemote(ctx, cleanDir, "origin", cleanURL)
+	return nil
 }
