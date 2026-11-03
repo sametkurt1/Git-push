@@ -1,0 +1,656 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/samet/github-push-manager/pkg/config"
+	"github.com/samet/github-push-manager/pkg/git"
+	"github.com/samet/github-push-manager/pkg/github"
+	"github.com/samet/github-push-manager/pkg/models"
+	"github.com/samet/github-push-manager/pkg/scanner"
+)
+
+// UI Color Palette & Lipgloss Styles
+var (
+	subtleStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	titleStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7D56F4")).Padding(0, 1)
+	badgeStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#5A4FCF")).Padding(0, 1)
+	selectedStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Background(lipgloss.Color("#20223A"))
+	normalStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0"))
+	warnStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")).Background(lipgloss.Color("#3A1515")).Padding(0, 1)
+	successStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B"))
+	infoStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#8BE9FD"))
+	boxBorder      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#44475A")).Padding(0, 1)
+	activeBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7D56F4")).Padding(0, 1)
+)
+
+type stateMode int
+
+const (
+	modeNormal stateMode = iota
+	modeInputCommit
+	modeInputToken
+	modeInputDir
+	modeActionBusy
+)
+
+type scanResultMsg struct {
+	projects []*models.Project
+	err      error
+}
+
+type actionResultMsg struct {
+	success bool
+	message string
+	err     error
+}
+
+type tokenVerifiedMsg struct {
+	user *models.GitHubUser
+	err  error
+}
+
+// Model defines the Bubble Tea interactive state.
+type Model struct {
+	gitService   *git.Service
+	githubClient *github.Client
+	configMgr    *config.Manager
+	scanner      *scanner.Scanner
+
+	projects      []*models.Project
+	selectedIndex int
+	mode          stateMode
+
+	textInput   textinput.Model
+	spinner     spinner.Model
+	statusText  string
+	currentUser *models.GitHubUser
+
+	currentDir string
+	token      string
+	width      int
+	height     int
+}
+
+// NewModel instantiates the UI state model.
+func NewModel(
+	gitService *git.Service,
+	githubClient *github.Client,
+	configMgr *config.Manager,
+	initialDir string,
+) Model {
+	ti := textinput.New()
+	ti.Focus()
+
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#00FFAA"))
+
+	settings := configMgr.GetSettings()
+	dir := initialDir
+	if dir == "" {
+		dir = settings.LastScannedDir
+	}
+	if dir == "" {
+		dir, _ = osGetwd()
+	}
+
+	sc := scanner.NewScanner(gitService, githubClient)
+
+	return Model{
+		gitService:   gitService,
+		githubClient: githubClient,
+		configMgr:    configMgr,
+		scanner:      sc,
+		mode:         modeNormal,
+		textInput:    ti,
+		spinner:      sp,
+		currentDir:   dir,
+		token:        settings.GitHubToken,
+		statusText:   "Ready. Press 's' to scan, '?' for help.",
+	}
+}
+
+func osGetwd() (string, error) {
+	return filepath.Abs(".")
+}
+
+// Init triggers initial scan and token verification.
+func (m Model) Init() tea.Cmd {
+	var cmds []tea.Cmd
+	cmds = append(cmds, m.spinner.Tick)
+
+	if m.token != "" {
+		cmds = append(cmds, m.verifyTokenCmd(m.token))
+	}
+	if m.currentDir != "" {
+		cmds = append(cmds, m.scanProjectsCmd(m.currentDir, true))
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m Model) verifyTokenCmd(token string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		user, err := m.githubClient.VerifyToken(ctx, token)
+		return tokenVerifiedMsg{user: user, err: err}
+	}
+}
+
+func (m Model) scanProjectsCmd(dir string, refreshRemote bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		projects, err := m.scanner.ScanDirectory(ctx, dir, m.currentUser, m.token, refreshRemote)
+		return scanResultMsg{projects: projects, err: err}
+	}
+}
+
+// Update processes Bubble Tea events and key presses.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
+
+	case spinner.TickMsg:
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+
+	case tokenVerifiedMsg:
+		if msg.err == nil && msg.user != nil {
+			m.currentUser = msg.user
+			m.statusText = fmt.Sprintf("Logged in as @%s (%d repos)", msg.user.Login, msg.user.PublicRepos+msg.user.TotalPrivateRepos)
+		} else {
+			m.currentUser = nil
+			m.statusText = "GitHub token invalid or unverified"
+		}
+		return m, nil
+
+	case scanResultMsg:
+		m.mode = modeNormal
+		if msg.err != nil {
+			m.statusText = fmt.Sprintf("Scan failed: %v", msg.err)
+		} else {
+			m.projects = msg.projects
+			if m.selectedIndex >= len(m.projects) {
+				m.selectedIndex = max(0, len(m.projects)-1)
+			}
+			m.statusText = fmt.Sprintf("Scanned %d repositories in %s", len(m.projects), m.currentDir)
+		}
+		return m, nil
+
+	case actionResultMsg:
+		m.mode = modeNormal
+		if msg.success {
+			m.statusText = successStyle.Render("✔ " + msg.message)
+		} else {
+			m.statusText = warnStyle.Render("✖ " + msg.message)
+		}
+		// Refresh project list after action
+		return m, m.scanProjectsCmd(m.currentDir, false)
+
+	case tea.KeyMsg:
+		switch m.mode {
+		case modeInputCommit:
+			switch msg.Type {
+			case tea.KeyEnter:
+				commitMsg := strings.TrimSpace(m.textInput.Value())
+				if commitMsg == "" {
+					commitMsg = "Update project files"
+				}
+				m.mode = modeActionBusy
+				m.statusText = "Pushing to GitHub..."
+				selectedProject := m.getSelectedProject()
+				return m, m.executePushCmd(selectedProject, commitMsg)
+
+			case tea.KeyEsc:
+				m.mode = modeNormal
+				m.statusText = "Push cancelled."
+				return m, nil
+			}
+			m.textInput, cmd = m.textInput.Update(msg)
+			return m, cmd
+
+		case modeInputToken:
+			switch msg.Type {
+			case tea.KeyEnter:
+				tok := strings.TrimSpace(m.textInput.Value())
+				m.token = tok
+				s := m.configMgr.GetSettings()
+				s.GitHubToken = tok
+				_ = m.configMgr.SaveSettings(s)
+				m.mode = modeNormal
+				m.statusText = "Token updated. Verifying..."
+				return m, m.verifyTokenCmd(tok)
+
+			case tea.KeyEsc:
+				m.mode = modeNormal
+				return m, nil
+			}
+			m.textInput, cmd = m.textInput.Update(msg)
+			return m, cmd
+
+		case modeInputDir:
+			switch msg.Type {
+			case tea.KeyEnter:
+				dir := strings.TrimSpace(m.textInput.Value())
+				if dir != "" {
+					m.currentDir = dir
+					s := m.configMgr.GetSettings()
+					s.LastScannedDir = dir
+					_ = m.configMgr.SaveSettings(s)
+					m.mode = modeActionBusy
+					m.statusText = "Scanning directory: " + dir
+					return m, m.scanProjectsCmd(dir, true)
+				}
+				m.mode = modeNormal
+				return m, nil
+
+			case tea.KeyEsc:
+				m.mode = modeNormal
+				return m, nil
+			}
+			m.textInput, cmd = m.textInput.Update(msg)
+			return m, cmd
+
+		case modeActionBusy:
+			// Ignore keys while busy
+			return m, nil
+
+		default:
+			switch msg.String() {
+			case "q", "ctrl+c":
+				return m, tea.Quit
+
+			case "up", "k":
+				if m.selectedIndex > 0 {
+					m.selectedIndex--
+				}
+
+			case "down", "j":
+				if m.selectedIndex < len(m.projects)-1 {
+					m.selectedIndex++
+				}
+
+			case "s", "r":
+				m.mode = modeActionBusy
+				m.statusText = "Rescanning repositories..."
+				return m, m.scanProjectsCmd(m.currentDir, true)
+
+			case "p":
+				proj := m.getSelectedProject()
+				if proj == nil {
+					return m, nil
+				}
+				if !proj.IsGitRepo {
+					m.statusText = "Not a git repo. Press 'i' to initialize."
+					return m, nil
+				}
+				m.mode = modeInputCommit
+				m.textInput.Reset()
+				m.textInput.Placeholder = "Enter commit message (default: Update project files)"
+				m.textInput.Focus()
+				return m, nil
+
+			case "l":
+				proj := m.getSelectedProject()
+				if proj == nil || !proj.IsGitRepo {
+					return m, nil
+				}
+				m.mode = modeActionBusy
+				m.statusText = "Pulling latest changes from remote..."
+				return m, m.executePullCmd(proj)
+
+			case "g":
+				proj := m.getSelectedProject()
+				if proj == nil {
+					return m, nil
+				}
+				if len(proj.SensitiveFilesFound) == 0 {
+					m.statusText = "No sensitive files detected in this project."
+					return m, nil
+				}
+				err := m.gitService.AddSensitiveToGitIgnore(proj.Path, proj.SensitiveFilesFound)
+				if err != nil {
+					m.statusText = fmt.Sprintf("Failed to protect files: %v", err)
+				} else {
+					m.configMgr.LogActivity("env_protected", proj.Path, proj.Name, "success", fmt.Sprintf("Protected %d files in .gitignore", len(proj.SensitiveFilesFound)))
+					m.statusText = successStyle.Render(fmt.Sprintf("Protected %d secrets in .gitignore!", len(proj.SensitiveFilesFound)))
+					return m, m.scanProjectsCmd(m.currentDir, false)
+				}
+
+			case "i":
+				proj := m.getSelectedProject()
+				if proj == nil {
+					return m, nil
+				}
+				if proj.IsGitRepo {
+					m.statusText = "Already a git repository."
+					return m, nil
+				}
+				m.mode = modeActionBusy
+				m.statusText = "Initializing Git repository..."
+				return m, m.executeInitCmd(proj)
+
+			case "d":
+				m.mode = modeInputDir
+				m.textInput.Reset()
+				m.textInput.SetValue(m.currentDir)
+				m.textInput.Focus()
+				return m, nil
+
+			case "t":
+				m.mode = modeInputToken
+				m.textInput.Reset()
+				m.textInput.Placeholder = "ghp_... or github_pat_..."
+				m.textInput.SetValue(m.token)
+				m.textInput.Focus()
+				return m, nil
+			}
+		}
+	}
+
+	return m, nil
+}
+
+func (m Model) getSelectedProject() *models.Project {
+	if len(m.projects) == 0 || m.selectedIndex >= len(m.projects) {
+		return nil
+	}
+	return m.projects[m.selectedIndex]
+}
+
+func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		// Stage changes if any
+		if proj.ChangesCount > 0 {
+			if err := m.gitService.Add(ctx, proj.Path, "-A"); err != nil {
+				return actionResultMsg{success: false, message: fmt.Sprintf("git add failed: %v", err)}
+			}
+			if err := m.gitService.Commit(ctx, proj.Path, commitMsg); err != nil {
+				// Commit might be empty if already committed
+			}
+		}
+
+		userLogin := ""
+		if m.currentUser != nil {
+			userLogin = m.currentUser.Login
+		}
+
+		err := m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		if err != nil {
+			m.configMgr.LogActivity("push", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err)}
+		}
+
+		m.configMgr.LogActivity("push", proj.Path, proj.Name, "success", commitMsg)
+		return actionResultMsg{success: true, message: fmt.Sprintf("Pushed '%s' successfully!", proj.Name)}
+	}
+}
+
+func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		userLogin := ""
+		if m.currentUser != nil {
+			userLogin = m.currentUser.Login
+		}
+
+		err := m.gitService.Pull(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		if err != nil {
+			m.configMgr.LogActivity("pull", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Pull failed: %v", err)}
+		}
+
+		m.configMgr.LogActivity("pull", proj.Path, proj.Name, "success", "Synced with remote")
+		return actionResultMsg{success: true, message: fmt.Sprintf("Pull complete for '%s'", proj.Name)}
+	}
+}
+
+func (m Model) executeInitCmd(proj *models.Project) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		if err := m.gitService.InitRepo(ctx, proj.Path); err != nil {
+			return actionResultMsg{success: false, message: fmt.Sprintf("Init failed: %v", err)}
+		}
+		_ = m.gitService.CreateGitIgnore(proj.Path, proj.TechStack)
+
+		m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "success", "Initialized repository")
+		return actionResultMsg{success: true, message: fmt.Sprintf("Initialized Git in '%s'", proj.Name)}
+	}
+}
+
+// View renders the terminal interface.
+func (m Model) View() string {
+	var sb strings.Builder
+
+	// 1. Header Bar
+	userBadge := subtleStyle.Render("No GitHub account")
+	if m.currentUser != nil {
+		userBadge = badgeStyle.Render("@" + m.currentUser.Login)
+	}
+	portableTag := ""
+	if m.configMgr.IsPortable() {
+		portableTag = infoStyle.Render("[PORTABLE]")
+	}
+
+	header := fmt.Sprintf("%s %s %s %s",
+		titleStyle.Render("🚀 GITHUB PUSH MANAGER (Go)"),
+		userBadge,
+		portableTag,
+		subtleStyle.Render("Dir: "+m.currentDir),
+	)
+	sb.WriteString(header + "\n\n")
+
+	// 2. Main Content Split Pane
+	leftWidth := 40
+	rightWidth := m.width - leftWidth - 6
+	if rightWidth < 30 {
+		rightWidth = 35
+	}
+
+	leftPane := m.renderProjectList(leftWidth)
+	rightPane := m.renderProjectDetails(rightWidth)
+
+	split := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane)
+	sb.WriteString(split + "\n\n")
+
+	// 3. Input Modal or Status Bar
+	switch m.mode {
+	case modeInputCommit:
+		sb.WriteString(activeBox.Render(
+			fmt.Sprintf("📝 Commit & Push: %s\n%s", m.getSelectedProject().Name, m.textInput.View()),
+		) + "\n")
+	case modeInputToken:
+		sb.WriteString(activeBox.Render(
+			fmt.Sprintf("🔑 GitHub Personal Access Token:\n%s", m.textInput.View()),
+		) + "\n")
+	case modeInputDir:
+		sb.WriteString(activeBox.Render(
+			fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View()),
+		) + "\n")
+	default:
+		spinnerView := ""
+		if m.mode == modeActionBusy {
+			spinnerView = m.spinner.View() + " "
+		}
+		statusBar := fmt.Sprintf("%s%s", spinnerView, m.statusText)
+		sb.WriteString(boxBorder.Render(statusBar) + "\n")
+	}
+
+	// 4. Keyboard Shortcuts Footer
+	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [g] Protect Secrets  [i] Init Git  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+	sb.WriteString(shortcuts)
+
+	return sb.String()
+}
+
+func (m Model) renderProjectList(width int) string {
+	var lines []string
+
+	if len(m.projects) == 0 {
+		return boxBorder.Width(width).Render("No projects found in directory.\nPress 'd' to change folder or 's' to scan.")
+	}
+
+	for i, p := range m.projects {
+		symbol := "✔"
+		statusCol := successStyle
+
+		if len(p.SensitiveFilesFound) > 0 {
+			symbol = "⚠"
+			statusCol = warnStyle
+		} else if !p.IsGitRepo {
+			symbol = "○"
+			statusCol = subtleStyle
+		} else if p.ChangesCount > 0 {
+			symbol = "●"
+			statusCol = lipgloss.NewStyle().Foreground(lipgloss.Color("#F1FA8C"))
+		} else if p.AheadCount > 0 {
+			symbol = "↑"
+			statusCol = lipgloss.NewStyle().Foreground(lipgloss.Color("#8BE9FD"))
+		} else if p.BehindCount > 0 {
+			symbol = "↓"
+			statusCol = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFB86C"))
+		}
+
+		lineText := fmt.Sprintf("%s %-20s [%s]", symbol, truncate(p.Name, 18), p.TechStack)
+
+		if i == m.selectedIndex {
+			lines = append(lines, selectedStyle.Width(width-2).Render(" ▸ "+lineText))
+		} else {
+			lines = append(lines, normalStyle.Width(width-2).Render("   "+statusCol.Render(lineText)))
+		}
+	}
+
+	box := boxBorder
+	if m.mode == modeNormal {
+		box = activeBox
+	}
+	return box.Width(width).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderProjectDetails(width int) string {
+	proj := m.getSelectedProject()
+	if proj == nil {
+		return boxBorder.Width(width).Render("Select a repository to view details.")
+	}
+
+	var sb strings.Builder
+	sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Render(proj.Name) + "\n")
+	sb.WriteString(subtleStyle.Render(proj.Path) + "\n\n")
+
+	// Tech & Status Badges
+	badges := fmt.Sprintf("Tech: %s  |  Status: %s",
+		badgeStyle.Render(string(proj.TechStack)),
+		formatStatus(proj.Status),
+	)
+	sb.WriteString(badges + "\n")
+
+	// Branch & Remote info
+	branchName := proj.GitBranch
+	if branchName == "" {
+		branchName = "(none/detached)"
+	}
+	sb.WriteString(fmt.Sprintf("Branch: %s   Ahead: %d   Behind: %d\n",
+		infoStyle.Render(branchName), proj.AheadCount, proj.BehindCount))
+
+	if proj.RemoteURL != "" {
+		sb.WriteString(fmt.Sprintf("Remote: %s\n", subtleStyle.Render(proj.RemoteURL)))
+	} else {
+		sb.WriteString(warnStyle.Render("No remote connected") + "\n")
+	}
+
+	// Sensitive Files Shield Alert
+	if len(proj.SensitiveFilesFound) > 0 {
+		sb.WriteString("\n" + warnStyle.Render(fmt.Sprintf("🛡 SECRET LEAK ALERT: %d sensitive file(s) unignored!", len(proj.SensitiveFilesFound))) + "\n")
+		for _, sf := range proj.SensitiveFilesFound {
+			sb.WriteString(warnStyle.Render("  ! "+sf) + "\n")
+		}
+		sb.WriteString(subtleStyle.Render("Press 'g' to safely append these files to .gitignore.\n"))
+	}
+
+	// Changes list
+	if len(proj.ChangedFiles) > 0 {
+		sb.WriteString(fmt.Sprintf("\nUncommitted Changes (%d):\n", len(proj.ChangedFiles)))
+		for i, f := range proj.ChangedFiles {
+			if i >= 6 {
+				sb.WriteString(subtleStyle.Render(fmt.Sprintf("  ...and %d more\n", len(proj.ChangedFiles)-6)))
+				break
+			}
+			fileColor := normalStyle
+			if f.IsSensitive {
+				fileColor = warnStyle
+			}
+			sb.WriteString(fileColor.Render(fmt.Sprintf("  [%s] %s\n", f.Status, f.Path)))
+		}
+	} else {
+		sb.WriteString("\n" + successStyle.Render("Working tree clean.") + "\n")
+	}
+
+	// Last Commit
+	if proj.LastCommit != nil {
+		sb.WriteString("\nLast Commit:\n")
+		sb.WriteString(fmt.Sprintf("  %s - %s (%s)\n",
+			subtleStyle.Render(truncate(proj.LastCommit.Hash, 7)),
+			proj.LastCommit.Message,
+			subtleStyle.Render(proj.LastCommit.RelativeTime),
+		))
+	}
+
+	return boxBorder.Width(width).Render(sb.String())
+}
+
+func formatStatus(st models.ProjectStatus) string {
+	switch st {
+	case models.StatusClean:
+		return successStyle.Render("Clean")
+	case models.StatusHasChanges:
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("#F1FA8C")).Render("Changes Pending")
+	case models.StatusAhead:
+		return infoStyle.Render("Unpushed Commits (Ahead)")
+	case models.StatusBehind:
+		return warnStyle.Render("Remote Updates Available (Behind)")
+	case models.StatusDiverged:
+		return warnStyle.Render("Diverged (Need Rebase)")
+	case models.StatusNoRemote:
+		return warnStyle.Render("No Remote")
+	case models.StatusNotGit:
+		return subtleStyle.Render("Not Git")
+	default:
+		return string(st)
+	}
+}
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-1] + "…"
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
