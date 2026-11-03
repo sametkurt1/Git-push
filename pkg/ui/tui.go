@@ -186,7 +186,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.projects = msg.projects
 			if m.selectedIndex >= len(m.projects) {
-				m.selectedIndex = max(0, len(m.projects)-1)
+				m.selectedIndex = maxInt(0, len(m.projects)-1)
 			}
 			m.statusText = fmt.Sprintf("Scanned %d repositories in %s", len(m.projects), m.currentDir)
 		}
@@ -648,7 +648,7 @@ func truncate(s string, maxLen int) string {
 	return s[:maxLen-1] + "…"
 }
 
-func max(a, b int) int {
+func maxInt(a, b int) int {
 	if a > b {
 		return a
 	}

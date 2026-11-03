@@ -406,6 +406,9 @@ func (s *Service) IsSensitivePath(relPath string) bool {
 	normalized := filepath.ToSlash(strings.TrimSpace(relPath))
 	base := strings.ToLower(filepath.Base(normalized))
 
+	if base == ".env.example" || base == ".env.sample" {
+		return false
+	}
 	if base == ".env" || strings.HasPrefix(base, ".env.") {
 		return true
 	}

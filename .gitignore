@@ -1,33 +1,35 @@
-# Dependencies
-node_modules/
-
-# Build artifacts
-dist/
-dist-electron/
-
-# Electron Builder and Portable output
-release/
-portable/
-data/
-.dev-data/
+# Binaries and build artifacts
+bin/
 *.exe
-*.zip
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
 
-# Environment and sensitive files
+# Local data & portable storage
+data/
+
+# Environment and sensitive secrets
 .env
 .env.*
+!.env.example
+!.env.sample
 *.local
 credentials.json
 secrets.json
+client_secret*.json
+*.pem
+*.key
+*.pfx
+id_rsa*
+.npmrc
 
-# Logs
+# Logs & temp files
 *.log
-npm-debug.log*
-yarn-debug.log*
+.DS_Store
+Thumbs.db
 
-# Editor
+# IDE and editors
 .vscode/
 .idea/
-*.suo
-*.user
-Thumbs.db
