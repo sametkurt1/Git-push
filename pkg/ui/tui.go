@@ -40,6 +40,7 @@ const (
 	modeInputToken
 	modeInputDir
 	modeActionBusy
+	modeSelectMissingRepos
 )
 
 type scanResultMsg struct {
@@ -67,6 +68,11 @@ type cloneStreamMsg struct {
 	summary  string
 }
 
+type missingReposFoundMsg struct {
+	repos []models.RemoteRepo
+	err   error
+}
+
 // Model defines the Bubble Tea interactive state.
 type Model struct {
 	gitService   *git.Service
@@ -89,10 +95,14 @@ type Model struct {
 	height     int
 
 	// Two-Way Sync / Clone Missing state
-	isCloningSync   bool
-	showSyncLogs    bool
-	syncLogs        []string
-	cloneStreamChan chan cloneStreamMsg
+	isCloningSync       bool
+	showSyncLogs        bool
+	syncLogs            []string
+	cloneStreamChan     chan cloneStreamMsg
+	missingRepos        []models.RemoteRepo
+	selectedMissing     map[int]bool
+	missingCursorIndex  int
+	missingScrollOffset int
 }
 
 // NewModel instantiates the UI state model.
@@ -121,16 +131,17 @@ func NewModel(
 	sc := scanner.NewScanner(gitService, githubClient)
 
 	return Model{
-		gitService:   gitService,
-		githubClient: githubClient,
-		configMgr:    configMgr,
-		scanner:      sc,
-		mode:         modeNormal,
-		textInput:    ti,
-		spinner:      sp,
-		currentDir:   dir,
-		token:        settings.GitHubToken,
-		statusText:   "Ready. Press 's' to scan, '?' for help.",
+		gitService:      gitService,
+		githubClient:    githubClient,
+		configMgr:       configMgr,
+		scanner:         sc,
+		mode:            modeNormal,
+		textInput:       ti,
+		spinner:         sp,
+		currentDir:      dir,
+		token:           settings.GitHubToken,
+		statusText:      "Ready. Press 's' to scan, '?' for help.",
+		selectedMissing: make(map[int]bool),
 	}
 }
 
@@ -244,6 +255,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.done {
 			m.isCloningSync = false
 			m.mode = modeNormal
+			m.missingRepos = nil
+			m.selectedMissing = make(map[int]bool)
 			if msg.summary != "" {
 				m.statusText = successStyle.Render("✔ " + msg.summary)
 			}
@@ -252,6 +265,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		return m, waitForCloneStream(m.cloneStreamChan)
+
+	case missingReposFoundMsg:
+		m.mode = modeNormal
+		if msg.err != nil {
+			m.statusText = warnStyle.Render("Failed to fetch missing repositories: " + msg.err.Error())
+			return m, nil
+		}
+		if len(msg.repos) == 0 {
+			m.statusText = successStyle.Render("✔ No missing repositories found. All remote repositories exist locally!")
+			return m, nil
+		}
+
+		m.mode = modeSelectMissingRepos
+		m.missingRepos = msg.repos
+		m.selectedMissing = make(map[int]bool)
+		m.missingCursorIndex = 0
+		m.missingScrollOffset = 0
+		m.showSyncLogs = false
+		m.statusText = fmt.Sprintf("Found %d missing repositories. [Space] Select, [a] Toggle All, [Enter] Clone, [Esc] Cancel", len(msg.repos))
+		return m, nil
 
 	case tea.KeyMsg:
 		switch m.mode {
@@ -318,6 +351,95 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.textInput, cmd = m.textInput.Update(msg)
 			return m, cmd
 
+		case modeSelectMissingRepos:
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+
+			case "esc", "q":
+				m.mode = modeNormal
+				m.missingRepos = nil
+				m.selectedMissing = make(map[int]bool)
+				m.statusText = "Clone cancelled. No repositories were downloaded."
+				return m, nil
+
+			case "up", "k":
+				if m.missingCursorIndex > 0 {
+					m.missingCursorIndex--
+					if m.missingCursorIndex < m.missingScrollOffset {
+						m.missingScrollOffset = m.missingCursorIndex
+					}
+				}
+				return m, nil
+
+			case "down", "j":
+				if m.missingCursorIndex < len(m.missingRepos)-1 {
+					m.missingCursorIndex++
+					maxVisible := m.getMissingVisibleCount()
+					if m.missingCursorIndex >= m.missingScrollOffset+maxVisible {
+						m.missingScrollOffset = m.missingCursorIndex - maxVisible + 1
+					}
+				}
+				return m, nil
+
+			case "home", "g":
+				m.missingCursorIndex = 0
+				m.missingScrollOffset = 0
+				return m, nil
+
+			case "end", "G":
+				if len(m.missingRepos) > 0 {
+					m.missingCursorIndex = len(m.missingRepos) - 1
+					maxVisible := m.getMissingVisibleCount()
+					if m.missingCursorIndex >= maxVisible {
+						m.missingScrollOffset = m.missingCursorIndex - maxVisible + 1
+					}
+				}
+				return m, nil
+
+			case " ", "x":
+				if len(m.missingRepos) > 0 {
+					m.selectedMissing[m.missingCursorIndex] = !m.selectedMissing[m.missingCursorIndex]
+					countSel := m.countSelectedMissing()
+					m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", countSel, len(m.missingRepos))
+				}
+				return m, nil
+
+			case "a":
+				allSelected := len(m.missingRepos) > 0 && m.countSelectedMissing() == len(m.missingRepos)
+				for i := 0; i < len(m.missingRepos); i++ {
+					m.selectedMissing[i] = !allSelected
+				}
+				countSel := m.countSelectedMissing()
+				m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", countSel, len(m.missingRepos))
+				return m, nil
+
+			case "enter":
+				var toClone []models.RemoteRepo
+				for i, r := range m.missingRepos {
+					if m.selectedMissing[i] {
+						toClone = append(toClone, r)
+					}
+				}
+				if len(toClone) == 0 {
+					m.statusText = warnStyle.Render("No repositories selected! Press [Space] to select repos, or [Esc] to cancel.")
+					return m, nil
+				}
+
+				m.isCloningSync = true
+				m.showSyncLogs = true
+				m.mode = modeActionBusy
+				m.syncLogs = []string{
+					fmt.Sprintf("[%s] Initializing clone of %d selected repositories...", time.Now().Format("15:04:05"), len(toClone)),
+				}
+				m.statusText = fmt.Sprintf("Cloning %d selected repositories...", len(toClone))
+				ch := make(chan cloneStreamMsg, 100)
+				m.cloneStreamChan = ch
+				go m.runCloneSelectedWorker(ch, toClone)
+				return m, waitForCloneStream(ch)
+			}
+			return m, nil
+
 		case modeActionBusy:
 			// Allow quitting with q or Ctrl+C even while busy
 			if msg.String() == "q" || msg.String() == "ctrl+c" {
@@ -352,7 +474,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.selectedIndex++
 				}
 
-			case "m":
+			case "m", "y":
 				if strings.TrimSpace(m.token) == "" {
 					m.statusText = warnStyle.Render("GitHub Personal Access Token required to clone missing repos. Press 't' to enter token.")
 					return m, nil
@@ -360,38 +482,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.isCloningSync {
 					return m, nil
 				}
-				m.isCloningSync = true
-				m.showSyncLogs = true
 				m.mode = modeActionBusy
-				m.syncLogs = []string{
-					fmt.Sprintf("[%s] Initializing Download / Clone Missing Repositories...", time.Now().Format("15:04:05")),
-				}
 				m.statusText = "Checking GitHub for missing repositories..."
-				ch := make(chan cloneStreamMsg, 100)
-				m.cloneStreamChan = ch
-				go m.runCloneMissingWorker(ch)
-				return m, waitForCloneStream(ch)
-
-			case "y":
-				// Full Two-Way Sync action
-				if strings.TrimSpace(m.token) == "" {
-					m.statusText = warnStyle.Render("GitHub Personal Access Token required for Full Sync. Press 't' to enter token.")
-					return m, nil
-				}
-				if m.isCloningSync {
-					return m, nil
-				}
-				m.isCloningSync = true
-				m.showSyncLogs = true
-				m.mode = modeActionBusy
-				m.syncLogs = []string{
-					fmt.Sprintf("[%s] Starting Full Two-Way Sync...", time.Now().Format("15:04:05")),
-				}
-				m.statusText = "Starting Full Sync..."
-				ch := make(chan cloneStreamMsg, 100)
-				m.cloneStreamChan = ch
-				go m.runCloneMissingWorker(ch)
-				return m, waitForCloneStream(ch)
+				return m, m.fetchMissingReposCmd()
 
 			case "s", "r":
 				m.mode = modeActionBusy
@@ -662,18 +755,26 @@ func (m Model) View() string {
 	)
 	sb.WriteString(header + "\n\n")
 
-	// 2. Main Content Split Pane
-	leftWidth := 40
-	rightWidth := m.width - leftWidth - 6
-	if rightWidth < 30 {
-		rightWidth = 35
+	// 2. Main Content: Split Pane or Missing Repositories Selector
+	if m.mode == modeSelectMissingRepos {
+		selectorWidth := m.width - 4
+		if selectorWidth < 60 {
+			selectorWidth = 60
+		}
+		sb.WriteString(m.renderMissingRepoSelector(selectorWidth) + "\n\n")
+	} else {
+		leftWidth := 40
+		rightWidth := m.width - leftWidth - 6
+		if rightWidth < 30 {
+			rightWidth = 35
+		}
+
+		leftPane := m.renderProjectList(leftWidth)
+		rightPane := m.renderProjectDetails(rightWidth)
+
+		split := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane)
+		sb.WriteString(split + "\n\n")
 	}
-
-	leftPane := m.renderProjectList(leftWidth)
-	rightPane := m.renderProjectDetails(rightWidth)
-
-	split := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane)
-	sb.WriteString(split + "\n\n")
 
 	// 3. Input Modal or Status Bar
 	switch m.mode {
@@ -689,6 +790,13 @@ func (m Model) View() string {
 		sb.WriteString(activeBox.Render(
 			fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View()),
 		) + "\n")
+	case modeSelectMissingRepos:
+		countSel := m.countSelectedMissing()
+		statusMsg := fmt.Sprintf("Selected %d of %d repositories. Press [Enter] to clone selected, or [Esc] to cancel.", countSel, len(m.missingRepos))
+		if m.statusText != "" {
+			statusMsg = m.statusText
+		}
+		sb.WriteString(activeBox.Render(statusMsg) + "\n")
 	default:
 		spinnerView := ""
 		if m.mode == modeActionBusy {
@@ -699,7 +807,12 @@ func (m Model) View() string {
 	}
 
 	// 4. Keyboard Shortcuts Footer
-	shortcuts := subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+	var shortcuts string
+	if m.mode == modeSelectMissingRepos {
+		shortcuts = subtleStyle.Render("[↑/↓] Nav  [Space] Select  [a] Toggle All  [Enter] Clone Selected  [Esc] Cancel")
+	} else {
+		shortcuts = subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+	}
 	sb.WriteString(shortcuts)
 
 	return sb.String()
@@ -860,9 +973,45 @@ func formatStatus(st models.ProjectStatus) string {
 	}
 }
 
+func (m Model) fetchMissingReposCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		missing, err := m.scanner.FindMissingRepos(ctx, m.currentDir, m.token)
+		return missingReposFoundMsg{repos: missing, err: err}
+	}
+}
+
+func (m Model) countSelectedMissing() int {
+	if m.selectedMissing == nil {
+		return 0
+	}
+	cnt := 0
+	for _, sel := range m.selectedMissing {
+		if sel {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (m Model) getMissingVisibleCount() int {
+	maxVisible := m.height - 15
+	if maxVisible < 5 {
+		maxVisible = 8
+	}
+	return maxVisible
+}
+
 func truncate(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(s) <= maxLen {
 		return s
+	}
+	if maxLen == 1 {
+		return "…"
 	}
 	return s[:maxLen-1] + "…"
 }
@@ -919,6 +1068,91 @@ func (m Model) renderSyncLogs(width int) string {
 	return box.Width(width).Render(sb.String())
 }
 
+func (m Model) renderMissingRepoSelector(width int) string {
+	var sb strings.Builder
+	title := titleStyle.Render("📥 SELECT REPOSITORIES TO CLONE (Remote GitHub Repos)")
+	sb.WriteString(title + "\n")
+
+	infoLine := fmt.Sprintf("Target: %s  |  Missing Repos: %d  |  Selected: %d",
+		subtleStyle.Render(m.currentDir),
+		len(m.missingRepos),
+		m.countSelectedMissing(),
+	)
+	sb.WriteString(infoLine + "\n")
+	sb.WriteString(subtleStyle.Render("Select repositories to clone. Use [Space] to toggle, [a] to select all, [Enter] to clone.") + "\n\n")
+
+	if len(m.missingRepos) == 0 {
+		sb.WriteString(subtleStyle.Render("No missing repositories to display.\n"))
+		return activeBox.Width(width).Render(sb.String())
+	}
+
+	maxVisible := m.getMissingVisibleCount()
+	if m.missingCursorIndex < m.missingScrollOffset {
+		m.missingScrollOffset = m.missingCursorIndex
+	} else if m.missingCursorIndex >= m.missingScrollOffset+maxVisible {
+		m.missingScrollOffset = m.missingCursorIndex - maxVisible + 1
+	}
+	if m.missingScrollOffset < 0 {
+		m.missingScrollOffset = 0
+	}
+
+	end := m.missingScrollOffset + maxVisible
+	if end > len(m.missingRepos) {
+		end = len(m.missingRepos)
+	}
+
+	urlMaxLen := width - 48
+	if urlMaxLen < 15 {
+		urlMaxLen = 15
+	}
+
+	for i := m.missingScrollOffset; i < end; i++ {
+		r := m.missingRepos[i]
+
+		checkSymbol := "[ ]"
+		checkCol := subtleStyle
+		if m.selectedMissing != nil && m.selectedMissing[i] {
+			checkSymbol = "[✔]"
+			checkCol = successStyle
+		}
+
+		visibility := "Public"
+		visCol := subtleStyle
+		if r.Private {
+			visibility = "Private"
+			visCol = warnStyle
+		}
+
+		cursor := "  "
+		isCursor := (i == m.missingCursorIndex)
+		if isCursor {
+			cursor = "▸ "
+		}
+
+		line := fmt.Sprintf("%s%s %-22s [%-7s] %s",
+			cursor,
+			checkCol.Render(checkSymbol),
+			truncate(r.Name, 22),
+			visCol.Render(visibility),
+			subtleStyle.Render(truncate(r.CloneURL, urlMaxLen)),
+		)
+
+		if isCursor {
+			sb.WriteString(selectedStyle.Width(width - 4).Render(line) + "\n")
+		} else {
+			sb.WriteString(normalStyle.Width(width - 4).Render(line) + "\n")
+		}
+	}
+
+	if len(m.missingRepos) > maxVisible {
+		scrollText := fmt.Sprintf("  --- Showing %d-%d of %d repositories (use [↑/↓] or [j/k] to scroll) ---",
+			m.missingScrollOffset+1, end, len(m.missingRepos))
+		sb.WriteString(subtleStyle.Render(scrollText) + "\n")
+	}
+
+	return activeBox.Width(width).Render(sb.String())
+}
+
 func waitForCloneStream(ch <-chan cloneStreamMsg) tea.Cmd {
 	return func() tea.Msg {
 		if ch == nil {
@@ -930,6 +1164,13 @@ func waitForCloneStream(ch <-chan cloneStreamMsg) tea.Cmd {
 		}
 		return msg
 	}
+}
+
+func (m Model) runCloneSelectedWorker(ch chan<- cloneStreamMsg, reposToClone []models.RemoteRepo) {
+	defer close(ch)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	m.executeCloneRepos(ctx, ch, reposToClone)
 }
 
 func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
@@ -965,12 +1206,26 @@ func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
 		return
 	}
 
-	ch <- cloneStreamMsg{
-		status:  "info",
-		message: fmt.Sprintf("Found %d missing repositories. Starting concurrent clone workers...", len(missing)),
+	m.executeCloneRepos(ctx, ch, missing)
+}
+
+func (m Model) executeCloneRepos(ctx context.Context, ch chan<- cloneStreamMsg, repos []models.RemoteRepo) {
+	if len(repos) == 0 {
+		ch <- cloneStreamMsg{
+			status:  "info",
+			message: "No repositories selected to clone.",
+			done:    true,
+			summary: "No repositories cloned (0 selected)",
+		}
+		return
 	}
 
-	for _, r := range missing {
+	ch <- cloneStreamMsg{
+		status:  "info",
+		message: fmt.Sprintf("Found %d repositories to clone. Starting concurrent clone workers...", len(repos)),
+	}
+
+	for _, r := range repos {
 		ch <- cloneStreamMsg{
 			status:  "info",
 			message: fmt.Sprintf("Queued: %s (%s)", r.Name, r.CloneURL),
@@ -982,7 +1237,7 @@ func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
 		userLogin = m.currentUser.Login
 	}
 
-	results := m.scanner.CloneMissingRepos(ctx, m.currentDir, missing, m.token, userLogin, 3, func(repoName, status, message string, pct int, err error) {
+	results := m.scanner.CloneMissingRepos(ctx, m.currentDir, repos, m.token, userLogin, 3, func(repoName, status, message string, pct int, err error) {
 		ch <- cloneStreamMsg{
 			repoName: repoName,
 			status:   status,
@@ -996,7 +1251,7 @@ func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
 	for _, res := range results {
 		if res.Success {
 			succeeded++
-			m.configMgr.LogActivity("clone", res.Path, res.RepoName, "success", "Cloned via Two-Way Sync")
+			m.configMgr.LogActivity("clone", res.Path, res.RepoName, "success", "Cloned via Selected Missing Sync")
 		} else {
 			failed++
 			errMsg := "unknown error"
@@ -1007,7 +1262,7 @@ func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
 		}
 	}
 
-	summary := fmt.Sprintf("Cloned %d missing repositories (%d succeeded, %d failed)", len(missing), succeeded, failed)
+	summary := fmt.Sprintf("Cloned %d repositories (%d succeeded, %d failed)", len(repos), succeeded, failed)
 	ch <- cloneStreamMsg{
 		status:  "info",
 		message: summary,
