@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,16 +21,16 @@ import (
 
 // UI Color Palette & Lipgloss Styles
 var (
-	subtleStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	titleStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7D56F4")).Padding(0, 1)
-	badgeStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#5A4FCF")).Padding(0, 1)
-	selectedStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Background(lipgloss.Color("#20223A"))
-	normalStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0"))
-	warnStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")).Background(lipgloss.Color("#3A1515")).Padding(0, 1)
-	successStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B"))
-	infoStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#8BE9FD"))
-	boxBorder      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#44475A")).Padding(0, 1)
-	activeBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7D56F4")).Padding(0, 1)
+	subtleStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7D56F4")).Padding(0, 1)
+	badgeStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#5A4FCF")).Padding(0, 1)
+	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Background(lipgloss.Color("#20223A"))
+	normalStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0"))
+	warnStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")).Background(lipgloss.Color("#3A1515")).Padding(0, 1)
+	successStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B"))
+	infoStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#8BE9FD"))
+	boxBorder     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#44475A")).Padding(0, 1)
+	activeBox     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7D56F4")).Padding(0, 1)
 )
 
 type stateMode int
@@ -49,9 +50,9 @@ type scanResultMsg struct {
 }
 
 type actionResultMsg struct {
-	success bool
-	message string
-	err     error
+	success       bool
+	message       string
+	refreshRemote bool
 }
 
 type tokenVerifiedMsg struct {
@@ -83,6 +84,7 @@ type Model struct {
 	projects      []*models.Project
 	selectedIndex int
 	mode          stateMode
+	isScanning    bool
 
 	textInput   textinput.Model
 	spinner     spinner.Model
@@ -125,7 +127,11 @@ func NewModel(
 		dir = settings.LastScannedDir
 	}
 	if dir == "" {
-		dir, _ = osGetwd()
+		if absDir, err := filepath.Abs("."); err == nil {
+			dir = absDir
+		} else {
+			dir = "."
+		}
 	}
 
 	sc := scanner.NewScanner(gitService, githubClient)
@@ -140,24 +146,18 @@ func NewModel(
 		spinner:         sp,
 		currentDir:      dir,
 		token:           settings.GitHubToken,
-		statusText:      "Ready. Press 's' to scan, '?' for help.",
+		statusText:      "Ready. Press 's' to scan.",
 		selectedMissing: make(map[int]bool),
 	}
 }
 
-func osGetwd() (string, error) {
-	return filepath.Abs(".")
-}
-
-// Init triggers initial scan and token verification.
+// Init triggers initial token verification or directory scan without running duplicate parallel scans.
 func (m Model) Init() tea.Cmd {
-	var cmds []tea.Cmd
-	cmds = append(cmds, m.spinner.Tick)
+	cmds := []tea.Cmd{m.spinner.Tick}
 
-	if m.token != "" {
+	if strings.TrimSpace(m.token) != "" {
 		cmds = append(cmds, m.verifyTokenCmd(m.token))
-	}
-	if m.currentDir != "" {
+	} else if m.currentDir != "" {
 		cmds = append(cmds, m.scanProjectsCmd(m.currentDir, true))
 	}
 	return tea.Batch(cmds...)
@@ -165,7 +165,7 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) verifyTokenCmd(token string) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		user, err := m.githubClient.VerifyToken(ctx, token)
 		return tokenVerifiedMsg{user: user, err: err}
@@ -173,10 +173,12 @@ func (m Model) verifyTokenCmd(token string) tea.Cmd {
 }
 
 func (m Model) scanProjectsCmd(dir string, refreshRemote bool) tea.Cmd {
+	user := m.currentUser
+	token := m.token
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		projects, err := m.scanner.ScanDirectory(ctx, dir, m.currentUser, m.token, refreshRemote)
+		projects, err := m.scanner.ScanDirectory(ctx, dir, user, token, refreshRemote)
 		return scanResultMsg{projects: projects, err: err}
 	}
 }
@@ -200,15 +202,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.currentUser = msg.user
 			m.statusText = fmt.Sprintf("Logged in as @%s (%d repos)", msg.user.Login, msg.user.PublicRepos+msg.user.TotalPrivateRepos)
 			m.githubClient.ClearCache()
-			return m, m.scanProjectsCmd(m.currentDir, true)
 		} else {
 			m.currentUser = nil
-			m.statusText = "GitHub token invalid or unverified"
-			return m, m.scanProjectsCmd(m.currentDir, true)
+			if msg.err != nil {
+				m.statusText = fmt.Sprintf("GitHub token unverified: %v", msg.err)
+			} else {
+				m.statusText = "GitHub token invalid or unverified"
+			}
 		}
 
+		// Only trigger automatic scan if user isn't currently inside a modal or active clone/action.
+		if m.mode == modeNormal || (m.mode == modeActionBusy && !m.isCloningSync) {
+			m.isScanning = true
+			m.mode = modeActionBusy
+			return m, m.scanProjectsCmd(m.currentDir, true)
+		}
+		return m, nil
+
 	case scanResultMsg:
-		m.mode = modeNormal
+		m.isScanning = false
+		if m.mode == modeActionBusy && !m.isCloningSync {
+			m.mode = modeNormal
+		}
 		if msg.err != nil {
 			m.statusText = fmt.Sprintf("Scan failed: %v", msg.err)
 		} else {
@@ -227,8 +242,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.statusText = warnStyle.Render("✖ " + msg.message)
 		}
-		// Refresh project list after action
-		return m, m.scanProjectsCmd(m.currentDir, false)
+		m.isScanning = true
+		return m, m.scanProjectsCmd(m.currentDir, msg.refreshRemote)
 
 	case cloneStreamMsg:
 		if msg.message != "" {
@@ -260,7 +275,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.summary != "" {
 				m.statusText = successStyle.Render("✔ " + msg.summary)
 			}
-			// Automatically refresh project list so newly cloned repos appear immediately
+			m.isScanning = true
 			return m, m.scanProjectsCmd(m.currentDir, false)
 		}
 
@@ -291,13 +306,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case modeInputCommit:
 			switch msg.Type {
 			case tea.KeyEnter:
+				selectedProject := m.getSelectedProject()
+				if selectedProject == nil {
+					m.mode = modeNormal
+					m.statusText = warnStyle.Render("No project selected.")
+					return m, nil
+				}
 				commitMsg := strings.TrimSpace(m.textInput.Value())
 				if commitMsg == "" {
 					commitMsg = "Update project files"
 				}
 				m.mode = modeActionBusy
 				m.statusText = "Pushing to GitHub..."
-				selectedProject := m.getSelectedProject()
 				return m, m.executePushCmd(selectedProject, commitMsg)
 
 			case tea.KeyEsc:
@@ -315,10 +335,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.token = tok
 				s := m.configMgr.GetSettings()
 				s.GitHubToken = tok
-				_ = m.configMgr.SaveSettings(s)
+				if err := m.configMgr.SaveSettings(s); err != nil {
+					m.mode = modeNormal
+					m.statusText = warnStyle.Render(fmt.Sprintf("Token kaydedilemedi: %v", err))
+					return m, nil
+				}
+				m.githubClient.ClearCache()
+				if tok == "" {
+					m.currentUser = nil
+					m.mode = modeNormal
+					m.statusText = "GitHub token cleared."
+					return m, nil
+				}
 				m.mode = modeActionBusy
 				m.statusText = "Token updated. Verifying with GitHub..."
-				m.githubClient.ClearCache()
 				return m, m.verifyTokenCmd(tok)
 
 			case tea.KeyEsc:
@@ -332,17 +362,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.Type {
 			case tea.KeyEnter:
 				dir := strings.TrimSpace(m.textInput.Value())
-				if dir != "" {
-					m.currentDir = dir
-					s := m.configMgr.GetSettings()
-					s.LastScannedDir = dir
-					_ = m.configMgr.SaveSettings(s)
-					m.mode = modeActionBusy
-					m.statusText = "Scanning directory: " + dir
-					return m, m.scanProjectsCmd(dir, true)
+				if dir == "" {
+					m.mode = modeNormal
+					return m, nil
 				}
-				m.mode = modeNormal
-				return m, nil
+				cleanDir := filepath.Clean(dir)
+				info, err := os.Stat(cleanDir)
+				if err != nil || !info.IsDir() {
+					m.mode = modeNormal
+					m.statusText = warnStyle.Render(fmt.Sprintf("Geçersiz veya bulunamayan klasör: %s", cleanDir))
+					return m, nil
+				}
+				m.currentDir = cleanDir
+				s := m.configMgr.GetSettings()
+				s.LastScannedDir = cleanDir
+				if err := m.configMgr.SaveSettings(s); err != nil {
+					m.statusText = warnStyle.Render(fmt.Sprintf("Dizin ayarı kaydedilemedi: %v", err))
+				} else {
+					m.statusText = "Scanning directory: " + cleanDir
+				}
+				m.mode = modeActionBusy
+				m.isScanning = true
+				return m, m.scanProjectsCmd(cleanDir, true)
 
 			case tea.KeyEsc:
 				m.mode = modeNormal
@@ -488,6 +529,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "s", "r":
 				m.mode = modeActionBusy
+				m.isScanning = true
 				m.statusText = "Rescanning repositories (live GitHub check)..."
 				m.githubClient.ClearCache()
 				return m, m.scanProjectsCmd(m.currentDir, true)
@@ -534,14 +576,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.statusText = "No sensitive files detected in this project."
 					return m, nil
 				}
-				err := m.gitService.AddSensitiveToGitIgnore(proj.Path, proj.SensitiveFilesFound)
-				if err != nil {
-					m.statusText = fmt.Sprintf("Failed to protect files: %v", err)
-				} else {
-					m.configMgr.LogActivity("env_protected", proj.Path, proj.Name, "success", fmt.Sprintf("Protected %d files in .gitignore", len(proj.SensitiveFilesFound)))
-					m.statusText = successStyle.Render(fmt.Sprintf("Protected %d secrets in .gitignore!", len(proj.SensitiveFilesFound)))
-					return m, m.scanProjectsCmd(m.currentDir, false)
+				if err := m.gitService.AddSensitiveToGitIgnore(proj.Path, proj.SensitiveFilesFound); err != nil {
+					m.statusText = warnStyle.Render(fmt.Sprintf("Failed to protect files: %v", err))
+					return m, nil
 				}
+				m.configMgr.LogActivity("env_protected", proj.Path, proj.Name, "success", fmt.Sprintf("Protected %d files in .gitignore", len(proj.SensitiveFilesFound)))
+				m.statusText = successStyle.Render(fmt.Sprintf("Protected %d secrets in .gitignore!", len(proj.SensitiveFilesFound)))
+				m.isScanning = true
+				return m, m.scanProjectsCmd(m.currentDir, false)
 
 			case "i":
 				proj := m.getSelectedProject()
@@ -578,62 +620,37 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) getSelectedProject() *models.Project {
-	if len(m.projects) == 0 || m.selectedIndex >= len(m.projects) {
+	if len(m.projects) == 0 || m.selectedIndex < 0 || m.selectedIndex >= len(m.projects) {
 		return nil
 	}
 	return m.projects[m.selectedIndex]
 }
 
 func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
+	userLogin := ""
+	if m.currentUser != nil {
+		userLogin = m.currentUser.Login
+	}
+	token := m.token
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		// 1. Check if repo is missing on GitHub
 		if proj.GitHubExists != nil && !*proj.GitHubExists {
 			return actionResultMsg{
 				success: false,
-				message: fmt.Sprintf("Repository '%s' not found on GitHub (deleted or doesn't exist). Press 'c' to create it on GitHub and push.", proj.GitHubRepo),
+				message: fmt.Sprintf("Repository '%s' not found on GitHub. Press 'c' to create it on GitHub and push.", proj.GitHubRepo),
 			}
 		}
 
-		// 2. ALWAYS stage all changes in working tree right now
-		if err := m.gitService.Add(ctx, proj.Path, "-A"); err != nil {
-			return actionResultMsg{success: false, message: fmt.Sprintf("git add failed: %v", err)}
-		}
-
-		// 3. Check porcelain status to see if anything was staged
-		statusV2, err := m.gitService.GetStatusV2(ctx, proj.Path)
-		hasStaged := false
-		if err == nil && statusV2 != nil {
-			for _, f := range statusV2.Files {
-				if f.Staged {
-					hasStaged = true
-					break
-				}
-			}
-		}
-
-		// 4. Commit if there are staged changes
-		if hasStaged {
-			if err := m.gitService.Commit(ctx, proj.Path, commitMsg); err != nil {
-				return actionResultMsg{success: false, message: fmt.Sprintf("git commit failed: %v", err)}
-			}
-		}
-
-		userLogin := ""
-		if m.currentUser != nil {
-			userLogin = m.currentUser.Login
-		}
-
-		err = m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		err := m.gitService.StageCommitAndPush(ctx, proj.Path, "origin", commitMsg, token, userLogin, nil)
 		if err != nil {
 			m.configMgr.LogActivity("push", proj.Path, proj.Name, "failed", err.Error())
-			errMsg := err.Error()
-			if strings.Contains(strings.ToLower(errMsg), "repository not found") || strings.Contains(strings.ToLower(errMsg), "not found") {
-				errMsg = "Repository not found on GitHub (deleted or not created). Press 'c' to create it."
-			}
-			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %s", errMsg)}
+			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err)}
 		}
 
 		m.configMgr.LogActivity("push", proj.Path, proj.Name, "success", commitMsg)
@@ -642,11 +659,23 @@ func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
 }
 
 func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
+	userLogin := ""
+	if m.currentUser != nil {
+		userLogin = m.currentUser.Login
+	}
+	token := m.token
+	settings := m.configMgr.GetSettings()
+	isPrivate := !strings.EqualFold(settings.DefaultVisibility, "public")
+
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		if strings.TrimSpace(m.token) == "" {
+		if strings.TrimSpace(token) == "" {
 			return actionResultMsg{success: false, message: "GitHub Personal Access Token required. Press 't' to enter token."}
 		}
 
@@ -656,9 +685,9 @@ func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
 		}
 
 		// 1. Create on GitHub
-		repo, err := m.githubClient.CreateRepository(ctx, m.token, github.CreateRepoRequest{
+		repo, err := m.githubClient.CreateRepository(ctx, token, github.CreateRepoRequest{
 			Name:     repoName,
-			Private:  true,
+			Private:  isPrivate,
 			AutoInit: false,
 		})
 		if err != nil {
@@ -669,45 +698,52 @@ func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
 		// 2. Ensure Git initialized
 		if !proj.IsGitRepo {
 			if err := m.gitService.InitRepo(ctx, proj.Path); err != nil {
-				return actionResultMsg{success: false, message: fmt.Sprintf("git init failed: %v", err)}
+				m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
+				return actionResultMsg{success: false, message: fmt.Sprintf("git init failed: %v", err), refreshRemote: true}
 			}
-			_ = m.gitService.CreateGitIgnore(proj.Path, proj.TechStack)
+			if err := m.gitService.CreateGitIgnore(proj.Path, proj.TechStack); err != nil {
+				m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
+				return actionResultMsg{success: false, message: fmt.Sprintf(".gitignore failed: %v", err), refreshRemote: true}
+			}
 		}
 
 		// 3. Connect remote URL
-		_ = m.gitService.AddRemote(ctx, proj.Path, "origin", repo.CloneURL)
-
-		// 4. Stage and commit all files
-		_ = m.gitService.Add(ctx, proj.Path, "-A")
-		_ = m.gitService.Commit(ctx, proj.Path, "Initial commit via GitHub Push Manager")
-
-		// 5. Push to newly created repository
-		userLogin := ""
-		if m.currentUser != nil {
-			userLogin = m.currentUser.Login
+		if err := m.gitService.AddRemote(ctx, proj.Path, "origin", repo.CloneURL); err != nil {
+			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("remote bağlantısı eklenemedi: %v", err), refreshRemote: true}
 		}
-		err = m.gitService.Push(ctx, proj.Path, "origin", m.token, userLogin, nil)
-		if err != nil {
-			return actionResultMsg{success: false, message: fmt.Sprintf("Repo created on GitHub, but initial push failed: %v", err)}
+
+		// 4. Stage, commit (if staged), and push to newly created repository
+		if err := m.gitService.StageCommitAndPush(ctx, proj.Path, "origin", "Initial commit via GitHub Push Manager", token, userLogin, nil); err != nil {
+			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Repo created on GitHub, but initial push failed: %v", err), refreshRemote: true}
 		}
 
 		m.githubClient.ClearCache()
 		m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "success", repo.HTMLURL)
-		return actionResultMsg{success: true, message: fmt.Sprintf("Created '%s' on GitHub & pushed code successfully!", repo.FullName)}
+		return actionResultMsg{
+			success:       true,
+			message:       fmt.Sprintf("Created '%s' on GitHub & pushed code successfully!", repo.FullName),
+			refreshRemote: true,
+		}
 	}
 }
 
 func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
+	userLogin := ""
+	if m.currentUser != nil {
+		userLogin = m.currentUser.Login
+	}
+	token := m.token
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-
-		userLogin := ""
-		if m.currentUser != nil {
-			userLogin = m.currentUser.Login
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
 		}
 
-		err := m.gitService.Pull(ctx, proj.Path, "origin", m.token, userLogin, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		err := m.gitService.Pull(ctx, proj.Path, "origin", token, userLogin, nil)
 		if err != nil {
 			m.configMgr.LogActivity("pull", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Pull failed: %v", err)}
@@ -720,13 +756,21 @@ func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
 
 func (m Model) executeInitCmd(proj *models.Project) tea.Cmd {
 	return func() tea.Msg {
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
 		if err := m.gitService.InitRepo(ctx, proj.Path); err != nil {
+			m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Init failed: %v", err)}
 		}
-		_ = m.gitService.CreateGitIgnore(proj.Path, proj.TechStack)
+		if err := m.gitService.CreateGitIgnore(proj.Path, proj.TechStack); err != nil {
+			m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Git initialized, but .gitignore creation failed: %v", err)}
+		}
 
 		m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "success", "Initialized repository")
 		return actionResultMsg{success: true, message: fmt.Sprintf("Initialized Git in '%s'", proj.Name)}
@@ -743,7 +787,7 @@ func (m Model) View() string {
 		userBadge = badgeStyle.Render("@" + m.currentUser.Login)
 	}
 	portableTag := ""
-	if m.configMgr.IsPortable() {
+	if m.configMgr != nil && m.configMgr.IsPortable() {
 		portableTag = infoStyle.Render("[PORTABLE]")
 	}
 
@@ -779,8 +823,12 @@ func (m Model) View() string {
 	// 3. Input Modal or Status Bar
 	switch m.mode {
 	case modeInputCommit:
+		projName := "Project"
+		if sel := m.getSelectedProject(); sel != nil {
+			projName = sel.Name
+		}
 		sb.WriteString(activeBox.Render(
-			fmt.Sprintf("📝 Commit & Push: %s\n%s", m.getSelectedProject().Name, m.textInput.View()),
+			fmt.Sprintf("📝 Commit & Push: %s\n%s", projName, m.textInput.View()),
 		) + "\n")
 	case modeInputToken:
 		sb.WriteString(activeBox.Render(
@@ -831,6 +879,9 @@ func (m Model) renderProjectList(width int) string {
 
 		if len(p.SensitiveFilesFound) > 0 {
 			symbol = "⚠"
+			statusCol = warnStyle
+		} else if p.Status == models.StatusError {
+			symbol = "!"
 			statusCol = warnStyle
 		} else if p.GitHubMatchStatus == models.MatchNotOnGitHub || (p.GitHubExists != nil && !*p.GitHubExists) {
 			symbol = "✖"
@@ -886,6 +937,10 @@ func (m Model) renderProjectDetails(width int) string {
 	)
 	sb.WriteString(badges + "\n")
 
+	if proj.Error != "" {
+		sb.WriteString(warnStyle.Render("Error: "+proj.Error) + "\n")
+	}
+
 	// Branch & Remote info
 	branchName := proj.GitBranch
 	if branchName == "" {
@@ -919,6 +974,18 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString(subtleStyle.Render("Press 'g' to safely append these files to .gitignore.\n"))
 	}
 
+	// Oversized Files Alert (>100MB GitHub Limit)
+	if len(proj.OversizedFiles) > 0 {
+		sb.WriteString("\n" + warnStyle.Render(fmt.Sprintf("⚠ OVERSIZED FILES (>100MB): %d file(s)", len(proj.OversizedFiles))) + "\n")
+		for i, f := range proj.OversizedFiles {
+			if i >= 4 {
+				sb.WriteString(subtleStyle.Render(fmt.Sprintf("  ...and %d more\n", len(proj.OversizedFiles)-4)))
+				break
+			}
+			sb.WriteString(warnStyle.Render("  ! "+f) + "\n")
+		}
+	}
+
 	// Changes list
 	if len(proj.ChangedFiles) > 0 {
 		sb.WriteString(fmt.Sprintf("\nUncommitted Changes (%d):\n", len(proj.ChangedFiles)))
@@ -928,7 +995,7 @@ func (m Model) renderProjectDetails(width int) string {
 				break
 			}
 			fileColor := normalStyle
-			if f.IsSensitive {
+			if f.IsSensitive || f.Status == "U" {
 				fileColor = warnStyle
 			}
 			sb.WriteString(fileColor.Render(fmt.Sprintf("  [%s] %s\n", f.Status, f.Path)))
@@ -968,16 +1035,20 @@ func formatStatus(st models.ProjectStatus) string {
 		return subtleStyle.Render("Not Git")
 	case models.StatusNotOnGitHub:
 		return warnStyle.Render("Deleted / Not on GitHub")
+	case models.StatusError:
+		return warnStyle.Render("Error")
 	default:
 		return string(st)
 	}
 }
 
 func (m Model) fetchMissingReposCmd() tea.Cmd {
+	dir := m.currentDir
+	token := m.token
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		missing, err := m.scanner.FindMissingRepos(ctx, m.currentDir, m.token)
+		missing, err := m.scanner.FindMissingRepos(ctx, dir, token)
 		return missingReposFoundMsg{repos: missing, err: err}
 	}
 }
@@ -1007,13 +1078,14 @@ func truncate(s string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
 	if maxLen == 1 {
 		return "…"
 	}
-	return s[:maxLen-1] + "…"
+	return string(runes[:maxLen-1]) + "…"
 }
 
 func maxInt(a, b int) int {
@@ -1124,7 +1196,7 @@ func (m Model) renderMissingRepoSelector(width int) string {
 		}
 
 		cursor := "  "
-		isCursor := (i == m.missingCursorIndex)
+		isCursor := i == m.missingCursorIndex
 		if isCursor {
 			cursor = "▸ "
 		}
@@ -1138,9 +1210,9 @@ func (m Model) renderMissingRepoSelector(width int) string {
 		)
 
 		if isCursor {
-			sb.WriteString(selectedStyle.Width(width - 4).Render(line) + "\n")
+			sb.WriteString(selectedStyle.Width(width-4).Render(line) + "\n")
 		} else {
-			sb.WriteString(normalStyle.Width(width - 4).Render(line) + "\n")
+			sb.WriteString(normalStyle.Width(width-4).Render(line) + "\n")
 		}
 	}
 
@@ -1171,42 +1243,6 @@ func (m Model) runCloneSelectedWorker(ch chan<- cloneStreamMsg, reposToClone []m
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	m.executeCloneRepos(ctx, ch, reposToClone)
-}
-
-func (m Model) runCloneMissingWorker(ch chan<- cloneStreamMsg) {
-	defer close(ch)
-
-	ch <- cloneStreamMsg{
-		status:  "info",
-		message: "Fetching complete repository list from GitHub (handling API pagination)...",
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-	defer cancel()
-
-	missing, err := m.scanner.FindMissingRepos(ctx, m.currentDir, m.token)
-	if err != nil {
-		ch <- cloneStreamMsg{
-			status:  "error",
-			message: fmt.Sprintf("Failed to fetch remote repositories: %v", err),
-			err:     err,
-			done:    true,
-			summary: fmt.Sprintf("Failed: %v", err),
-		}
-		return
-	}
-
-	if len(missing) == 0 {
-		ch <- cloneStreamMsg{
-			status:  "info",
-			message: "No missing repositories found. All remote repositories exist locally!",
-			done:    true,
-			summary: "All GitHub repositories exist locally (0 missing)",
-		}
-		return
-	}
-
-	m.executeCloneRepos(ctx, ch, missing)
 }
 
 func (m Model) executeCloneRepos(ctx context.Context, ch chan<- cloneStreamMsg, repos []models.RemoteRepo) {

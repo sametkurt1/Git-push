@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,21 +31,106 @@ const (
 	NetworkTimeout = 180 * time.Second
 )
 
+// Sentinel errors for clear caller inspection via errors.Is.
+var (
+	ErrGitNotFound      = errors.New("git aracı sistemde bulunamadı")
+	ErrNotGitRepo       = errors.New("geçerli bir Git deposu değil")
+	ErrDetachedHEAD     = errors.New("HEAD ayrılmış (detached HEAD) durumda")
+	ErrNoCommits        = errors.New("depoda henüz hiç commit bulunmuyor")
+	ErrNoRemote         = errors.New("uzak depo (remote) tanımlı değil")
+	ErrConflict         = errors.New("birleştirme/rebase çakışması (conflict) tespit edildi")
+	ErrDirtyWorkingTree = errors.New("çalışma dizininde commit'lenmemiş değişiklikler var")
+	ErrRepoBusy         = errors.New("depo üzerinde başka bir Git işlemi devam ediyor")
+)
+
+// ConflictError provides exact conflicted file paths when merge/rebase conflicts occur.
+type ConflictError struct {
+	Files   []string
+	Aborted bool
+	Err     error
+}
+
+func (e *ConflictError) Error() string {
+	fileList := "bilinmeyen dosyalar"
+	if len(e.Files) > 0 {
+		fileList = strings.Join(e.Files, ", ")
+	}
+	if e.Aborted {
+		return fmt.Sprintf("çakışma (CONFLICT) nedeniyle işlem güvenli şekilde geri alınıp durduruldu; çakışan dosyalar: %s", fileList)
+	}
+	return fmt.Sprintf("çözümlenmemiş çakışma (CONFLICT) mevcut, işlem durduruldu; çakışan dosyalar: %s", fileList)
+}
+
+func (e *ConflictError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrConflict, e.Err}
+	}
+	return []error{ErrConflict}
+}
+
 var (
 	tokenRegexes = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)https?://[^\s/@]+@github\.com`),
 		regexp.MustCompile(`(?i)https?://[^:\s]+:[^@\s]+@github\.com`),
 		regexp.MustCompile(`x-access-token:[^@\s"']+@`),
 		regexp.MustCompile(`(?i)AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+`),
+		regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._-]+`),
 		regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
 		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{10,}`),
 	}
+	reBranchAB         = regexp.MustCompile(`\+(\d+)\s+-(\d+)`)
+	reWritingObjects   = regexp.MustCompile(`Writing objects:\s+(\d+)%`)
+	reReceivingObjects = regexp.MustCompile(`Receiving objects:\s+(\d+)%`)
+	reWhitespace       = regexp.MustCompile(`\s+`)
+	reInvalidRepoChars = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+	reMultiDash        = regexp.MustCompile(`-{2,}`)
+	reConflictInFile   = regexp.MustCompile(`(?i)CONFLICT\s*\([^)]+\):\s*(?:Merge conflict in|.*?\bin)\s+(.+)$`)
+	reConflictDelFile  = regexp.MustCompile(`(?i)CONFLICT\s*\([^)]+\):\s*(.+?)\s+deleted in\b`)
 )
 
-// Service encapsulates Git CLI operations with safe argument isolation.
+// repoLock serializes operations on the same repository to prevent .git/index.lock collisions
+// while supporting context-aware cancellation and non-blocking TryLock.
+type repoLock struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func newRepoLock() *repoLock {
+	return &repoLock{ch: make(chan struct{}, 1)}
+}
+
+func (l *repoLock) TryLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case l.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *repoLock) Lock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case l.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %v", ErrRepoBusy, ctx.Err())
+	}
+}
+
+func (l *repoLock) Unlock() {
+	<-l.ch
+}
+
+// Service encapsulates Git CLI operations with safe argument isolation and per-repo locking.
 type Service struct {
-	gitPath string
-	mu      sync.RWMutex
+	gitPath     string
+	repoLocksMu sync.Mutex
+	repoLocks   map[string]*repoLock
 }
 
 // NewService creates a new GitService.
@@ -51,24 +139,60 @@ func NewService(customGitPath string) *Service {
 	if p == "" {
 		p = "git"
 	}
-	return &Service{gitPath: p}
-}
-
-// SetGitPath updates the git binary path.
-func (s *Service) SetGitPath(p string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if strings.TrimSpace(p) != "" {
-		s.gitPath = strings.TrimSpace(p)
-	} else {
-		s.gitPath = "git"
+	return &Service{
+		gitPath:   p,
+		repoLocks: make(map[string]*repoLock),
 	}
 }
 
-func (s *Service) getGitPath() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.gitPath
+func (s *Service) getRepoLock(projectPath string) *repoLock {
+	key := repoLockKey(projectPath)
+	s.repoLocksMu.Lock()
+	defer s.repoLocksMu.Unlock()
+	lock, ok := s.repoLocks[key]
+	if !ok {
+		lock = newRepoLock()
+		s.repoLocks[key] = lock
+	}
+	return lock
+}
+
+func repoLockKey(projectPath string) string {
+	clean := filepath.Clean(strings.TrimSpace(projectPath))
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if runtime.GOOS == "windows" {
+		clean = strings.ToLower(clean)
+	}
+	return clean
+}
+
+// TryLockRepo attempts a non-blocking lock on the repository path.
+// Useful for periodic background tasks so they skip repositories currently busy with manual actions.
+func (s *Service) TryLockRepo(projectPath string) (func(), bool) {
+	lock := s.getRepoLock(projectPath)
+	if !lock.TryLock() {
+		return nil, false
+	}
+	return lock.Unlock, true
+}
+
+func (s *Service) lockRepo(ctx context.Context, projectPath string) (func(), error) {
+	lock := s.getRepoLock(projectPath)
+	if err := lock.Lock(ctx); err != nil {
+		return nil, err
+	}
+	return lock.Unlock, nil
+}
+
+// ValidateGitBinary ensures git executable is available via exec.LookPath.
+func (s *Service) ValidateGitBinary() (string, error) {
+	resolved, err := exec.LookPath(s.gitPath)
+	if err != nil {
+		return "", fmt.Errorf("%w (%q). Lütfen Git'i yükleyin ve PATH ortam değişkenine ekleyin: %v", ErrGitNotFound, s.gitPath, err)
+	}
+	return resolved, nil
 }
 
 // SanitizeOutput scrubs sensitive GitHub credentials from console/log output.
@@ -79,14 +203,18 @@ func (s *Service) SanitizeOutput(text string) string {
 	out := text
 	for _, re := range tokenRegexes {
 		out = re.ReplaceAllStringFunc(out, func(match string) string {
-			if strings.HasPrefix(match, "gh") || strings.HasPrefix(match, "github_pat") {
+			lower := strings.ToLower(match)
+			if strings.HasPrefix(lower, "gh") || strings.HasPrefix(lower, "github_pat") {
 				if len(match) > 8 {
 					return match[:4] + "***"
 				}
 				return "***"
 			}
-			if strings.HasPrefix(strings.ToLower(match), "authorization") {
+			if strings.HasPrefix(lower, "authorization") {
 				return "AUTHORIZATION: basic ***"
+			}
+			if strings.HasPrefix(lower, "bearer") {
+				return "Bearer ***"
 			}
 			return "https://***@github.com"
 		})
@@ -95,7 +223,7 @@ func (s *Service) SanitizeOutput(text string) string {
 }
 
 // BuildAuthArgs returns Git command configuration flags that provide bearer credentials
-// without storing tokens on disk (.git/config) or exposing them in process lists.
+// without storing tokens on disk (.git/config).
 func (s *Service) BuildAuthArgs(token, username string) []string {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
@@ -123,6 +251,13 @@ type ExecOptions struct {
 
 // Exec executes a git command safely using os/exec with argument slices.
 func (s *Service) Exec(ctx context.Context, dir string, args []string, opts *ExecOptions) (string, string, error) {
+	return s.execUnlocked(ctx, dir, args, opts)
+}
+
+func (s *Service) execUnlocked(ctx context.Context, dir string, args []string, opts *ExecOptions) (string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts == nil {
 		opts = &ExecOptions{Timeout: DefaultTimeout}
 	}
@@ -131,61 +266,78 @@ func (s *Service) Exec(ctx context.Context, dir string, args []string, opts *Exe
 		timeout = DefaultTimeout
 	}
 
+	gitBin, err := s.ValidateGitBinary()
+	if err != nil {
+		return "", "", err
+	}
+
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, s.getGitPath(), args...)
+	// Prepend core.quotePath=false so Turkish/Unicode filenames are never octal-escaped.
+	fullArgs := append([]string{"-c", "core.quotePath=false"}, args...)
+	cmd := exec.CommandContext(cmdCtx, gitBin, fullArgs...)
+	configureCmd(cmd)
+
 	if dir != "" {
 		cmd.Dir = filepath.Clean(dir)
 	}
 
-	// Environment isolation
-	env := os.Environ()
-	env = append(env,
-		"LC_ALL=C",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_OPTIONAL_LOCKS=0",
-		"GCM_INTERACTIVE=Never",
-		"GCM_MODALPROMPT=0",
-		"GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
-	)
-	if opts.ExtraEnv != nil {
-		for k, v := range opts.ExtraEnv {
-			env = append(env, fmt.Sprintf("%s=%s", k, v))
-		}
+	envOverrides := map[string]string{
+		"LC_ALL":              "C",
+		"GIT_TERMINAL_PROMPT": "0",
+		"GIT_OPTIONAL_LOCKS":  "0",
+		"GCM_INTERACTIVE":     "never",
+		"GCM_MODALPROMPT":     "0",
+		"GIT_ASKPASS":         "",
+		"SSH_ASKPASS":         "",
+		"GIT_SSH_COMMAND":     "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
 	}
-	cmd.Env = env
+	for k, v := range opts.ExtraEnv {
+		envOverrides[k] = v
+	}
+	cmd.Env = mergeEnv(os.Environ(), envOverrides)
 
-	var stdoutBuf, stderrBuf bytes.Buffer
+	var (
+		stdoutBuf bytes.Buffer
+		stderrBuf bytes.Buffer
+		pw        *io.PipeWriter
+		pipeWg    sync.WaitGroup
+	)
 	cmd.Stdout = &stdoutBuf
 
 	if opts.OnStderr != nil {
-		pr, pw := io.Pipe()
+		var pr *io.PipeReader
+		pr, pw = io.Pipe()
 		cmd.Stderr = io.MultiWriter(&stderrBuf, pw)
+		pipeWg.Add(1)
 		go func() {
+			defer pipeWg.Done()
+			defer pr.Close()
 			buf := make([]byte, 1024)
 			var lineBuf string
+			flushSegment := func(seg string) {
+				trimmed := strings.TrimSpace(seg)
+				if trimmed != "" {
+					opts.OnStderr(s.SanitizeOutput(trimmed))
+				}
+			}
 			for {
-				n, err := pr.Read(buf)
+				n, readErr := pr.Read(buf)
 				if n > 0 {
-					chunk := string(buf[:n])
+					chunk := strings.ReplaceAll(string(buf[:n]), "\r", "\n")
 					lineBuf += chunk
 					lines := strings.Split(lineBuf, "\n")
 					lineBuf = lines[len(lines)-1]
 					for _, l := range lines[:len(lines)-1] {
-						l = strings.TrimSpace(l)
-						if l != "" {
-							opts.OnStderr(s.SanitizeOutput(l))
-						}
+						flushSegment(l)
 					}
 				}
-				if err != nil {
+				if readErr != nil {
 					break
 				}
 			}
-			if remaining := strings.TrimSpace(lineBuf); remaining != "" {
-				opts.OnStderr(s.SanitizeOutput(remaining))
-			}
+			flushSegment(lineBuf)
 		}()
 	} else {
 		cmd.Stderr = &stderrBuf
@@ -195,7 +347,12 @@ func (s *Service) Exec(ctx context.Context, dir string, args []string, opts *Exe
 		cmd.Stdin = opts.Stdin
 	}
 
-	err := cmd.Run()
+	runErr := cmd.Run()
+	if pw != nil {
+		_ = pw.Close()
+		pipeWg.Wait()
+	}
+
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
 
@@ -205,32 +362,117 @@ func (s *Service) Exec(ctx context.Context, dir string, args []string, opts *Exe
 	}
 	cleanStderr := s.SanitizeOutput(stderr)
 
-	if cmdCtx.Err() == context.DeadlineExceeded {
-		return cleanStdout, cleanStderr, fmt.Errorf("git command timed out after %v", timeout)
+	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+		return cleanStdout, cleanStderr, fmt.Errorf("git komutu %v içinde yanıt vermedi (zaman aşımı): %w", timeout, cmdCtx.Err())
 	}
-	if err != nil {
+	if errors.Is(cmdCtx.Err(), context.Canceled) {
+		return cleanStdout, cleanStderr, fmt.Errorf("git komutu iptal edildi: %w", cmdCtx.Err())
+	}
+	if runErr != nil {
 		errMsg := strings.TrimSpace(cleanStderr)
 		if errMsg == "" {
 			errMsg = strings.TrimSpace(cleanStdout)
 		}
 		if errMsg == "" {
-			errMsg = err.Error()
+			errMsg = s.SanitizeOutput(runErr.Error())
+			return cleanStdout, cleanStderr, fmt.Errorf("git komutu başarısız oldu (%s): %w", errMsg, runErr)
 		}
-		return cleanStdout, cleanStderr, fmt.Errorf("%s", errMsg)
+		return cleanStdout, cleanStderr, fmt.Errorf("%s: %w", errMsg, runErr)
 	}
 
 	return cleanStdout, cleanStderr, nil
 }
 
-// IsGitRepo verifies whether a directory is a Git repository.
+func mergeEnv(base []string, overrides map[string]string) []string {
+	normalizeKey := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+
+	overrideNormalized := make(map[string]bool, len(overrides))
+	for k := range overrides {
+		overrideNormalized[normalizeKey(k)] = true
+	}
+
+	result := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			result = append(result, entry)
+			continue
+		}
+		k := normalizeKey(entry[:idx])
+		if !overrideNormalized[k] {
+			result = append(result, entry)
+		}
+	}
+	for k, v := range overrides {
+		result = append(result, fmt.Sprintf("%s=%s", k, v))
+	}
+	return result
+}
+
+func (s *Service) validateRepoUnlocked(ctx context.Context, projectPath string) error {
+	cleanPath := filepath.Clean(strings.TrimSpace(projectPath))
+	if cleanPath == "" || cleanPath == "." && projectPath == "" {
+		return fmt.Errorf("hedef dizin belirtilmedi")
+	}
+
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("hedef dizin bulunamadı (%s): %w", cleanPath, err)
+		}
+		return fmt.Errorf("hedef dizine erişilemedi (%s): %w", cleanPath, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("hedef yol bir klasör değil: %s", cleanPath)
+	}
+
+	if _, err := s.ValidateGitBinary(); err != nil {
+		return err
+	}
+
+	stdout, _, err := s.execUnlocked(ctx, cleanPath, []string{"rev-parse", "--is-inside-work-tree"}, &ExecOptions{Timeout: 5 * time.Second})
+	if err != nil || strings.TrimSpace(stdout) != "true" {
+		if err != nil {
+			return fmt.Errorf("%w (%s): %v", ErrNotGitRepo, cleanPath, err)
+		}
+		return fmt.Errorf("%w: %s", ErrNotGitRepo, cleanPath)
+	}
+	return nil
+}
+
+// ValidateRepo verifies directory existence, git binary availability, and git work-tree validity.
+func (s *Service) ValidateRepo(ctx context.Context, projectPath string) error {
+	return s.validateRepoUnlocked(ctx, projectPath)
+}
+
+// IsGitRepo verifies whether a directory is itself a valid Git repository root/worktree.
 func (s *Service) IsGitRepo(dir string) bool {
-	gitDir := filepath.Join(dir, ".git")
-	info, err := os.Stat(gitDir)
+	cleanPath := filepath.Clean(strings.TrimSpace(dir))
+	info, err := os.Stat(cleanPath)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+
+	gitDir := filepath.Join(cleanPath, ".git")
+	gitInfo, err := os.Stat(gitDir)
 	if err != nil {
 		return false
 	}
-	// Can be directory or worktree file
-	return info.IsDir() || !info.IsDir()
+	// .git must be either a directory or a worktree pointer file (.git regular file).
+	if !gitInfo.IsDir() && !gitInfo.Mode().IsRegular() {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stdout, _, err := s.execUnlocked(ctx, cleanPath, []string{"rev-parse", "--is-inside-work-tree"}, &ExecOptions{Timeout: 5 * time.Second})
+	return err == nil && strings.TrimSpace(stdout) == "true"
 }
 
 // StatusV2Result captures parsed porcelain v2 status.
@@ -246,8 +488,21 @@ type StatusV2Result struct {
 // GetStatusV2 parses git status with high precision using --porcelain=v2 -z.
 // -z ensures NUL byte delimiters, preserving Turkish/Unicode characters and spaces in filenames.
 func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV2Result, error) {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	return s.getStatusV2Unlocked(ctx, projectPath)
+}
+
+func (s *Service) getStatusV2Unlocked(ctx context.Context, projectPath string) (*StatusV2Result, error) {
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return nil, err
+	}
+
 	args := []string{
-		"-c", "core.quotePath=false",
 		"status",
 		"--porcelain=v2",
 		"--branch",
@@ -255,9 +510,9 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 		"--untracked-files=all",
 	}
 
-	stdout, _, err := s.Exec(ctx, projectPath, args, &ExecOptions{RawStdout: true})
+	stdout, _, err := s.execUnlocked(ctx, projectPath, args, &ExecOptions{RawStdout: true})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("git status okunamadı: %w", err)
 	}
 
 	result := &StatusV2Result{
@@ -276,26 +531,26 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 			continue
 		}
 
-		if strings.HasPrefix(entry, "# branch.oid ") {
+		switch {
+		case strings.HasPrefix(entry, "# branch.oid "):
 			oid := strings.TrimSpace(entry[13:])
 			if oid == "(initial)" {
 				result.HasCommits = false
 			}
-		} else if strings.HasPrefix(entry, "# branch.head ") {
+		case strings.HasPrefix(entry, "# branch.head "):
 			head := strings.TrimSpace(entry[14:])
 			if head != "(detached)" && head != "" {
 				result.Branch = head
 			}
-		} else if strings.HasPrefix(entry, "# branch.upstream ") {
+		case strings.HasPrefix(entry, "# branch.upstream "):
 			result.HasUpstream = true
-		} else if strings.HasPrefix(entry, "# branch.ab ") {
-			re := regexp.MustCompile(`\+(\d+)\s+-(\d+)`)
-			matches := re.FindStringSubmatch(entry[12:])
+		case strings.HasPrefix(entry, "# branch.ab "):
+			matches := reBranchAB.FindStringSubmatch(entry[12:])
 			if len(matches) == 3 {
 				result.Ahead, _ = strconv.Atoi(matches[1])
 				result.Behind, _ = strconv.Atoi(matches[2])
 			}
-		} else if strings.HasPrefix(entry, "? ") {
+		case strings.HasPrefix(entry, "? "):
 			relPath := entry[2:]
 			result.Files = append(result.Files, models.ChangedFile{
 				Path:        filepath.Clean(relPath),
@@ -303,19 +558,25 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 				Staged:      false,
 				IsSensitive: s.IsSensitivePath(relPath),
 			})
-		} else if strings.HasPrefix(entry, "u ") {
-			parts := strings.Split(entry, " ")
-			relPath := strings.Join(parts[10:], " ")
+		case strings.HasPrefix(entry, "u "):
+			parts := strings.SplitN(entry, " ", 11)
+			if len(parts) < 11 {
+				continue
+			}
+			relPath := parts[10]
 			result.Files = append(result.Files, models.ChangedFile{
 				Path:        filepath.Clean(relPath),
 				Status:      "U",
 				Staged:      false,
 				IsSensitive: s.IsSensitivePath(relPath),
 			})
-		} else if strings.HasPrefix(entry, "1 ") {
-			parts := strings.Split(entry, " ")
+		case strings.HasPrefix(entry, "1 "):
+			parts := strings.SplitN(entry, " ", 9)
+			if len(parts) < 9 || len(parts[1]) < 2 {
+				continue
+			}
 			xy := parts[1]
-			relPath := strings.Join(parts[8:], " ")
+			relPath := parts[8]
 			staged := xy[0] != '.'
 			code := xy[1]
 			if staged {
@@ -327,12 +588,15 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 				Staged:      staged,
 				IsSensitive: s.IsSensitivePath(relPath),
 			})
-		} else if strings.HasPrefix(entry, "2 ") {
-			parts := strings.Split(entry, " ")
+		case strings.HasPrefix(entry, "2 "):
+			parts := strings.SplitN(entry, " ", 10)
+			if len(parts) < 10 || len(parts[1]) < 2 {
+				continue
+			}
 			xy := parts[1]
-			relPath := strings.Join(parts[9:], " ")
-			// If rename, next token is original path
-			if i+1 < len(entries) && !strings.HasPrefix(entries[i+1], "#") && !strings.HasPrefix(entries[i+1], "1 ") && !strings.HasPrefix(entries[i+1], "2 ") && !strings.HasPrefix(entries[i+1], "? ") {
+			relPath := parts[9]
+			// In -z mode, rename/copy entry is always followed by NUL-separated origPath.
+			if i+1 < len(entries) {
 				i++
 			}
 			staged := xy[0] != '.'
@@ -347,8 +611,8 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 
 	// Calculate ahead count if no upstream branch is configured
 	if !result.HasUpstream && result.HasCommits {
-		revOut, _, err := s.Exec(ctx, projectPath, []string{"rev-list", "--count", "HEAD", "--not", "--remotes"}, &ExecOptions{Timeout: 5 * time.Second})
-		if err == nil {
+		revOut, _, revErr := s.execUnlocked(ctx, projectPath, []string{"rev-list", "--count", "HEAD", "--not", "--remotes"}, &ExecOptions{Timeout: 5 * time.Second})
+		if revErr == nil {
 			result.Ahead, _ = strconv.Atoi(strings.TrimSpace(revOut))
 		}
 	}
@@ -358,39 +622,79 @@ func (s *Service) GetStatusV2(ctx context.Context, projectPath string) (*StatusV
 
 // GetBranch retrieves the current branch name or returns empty string if detached.
 func (s *Service) GetBranch(ctx context.Context, projectPath string) (string, error) {
-	stdout, _, err := s.Exec(ctx, projectPath, []string{"symbolic-ref", "--short", "-q", "HEAD"}, nil)
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return s.getBranchUnlocked(ctx, projectPath)
+}
+
+func (s *Service) getBranchUnlocked(ctx context.Context, projectPath string) (string, error) {
+	stdout, _, err := s.execUnlocked(ctx, projectPath, []string{"symbolic-ref", "--short", "-q", "HEAD"}, nil)
 	if err == nil && strings.TrimSpace(stdout) != "" {
 		return strings.TrimSpace(stdout), nil
 	}
-	stdout, _, err = s.Exec(ctx, projectPath, []string{"rev-parse", "--abbrev-ref", "HEAD"}, nil)
+	stdout, _, err = s.execUnlocked(ctx, projectPath, []string{"rev-parse", "--abbrev-ref", "HEAD"}, nil)
 	if err != nil {
 		return "", err
 	}
 	branch := strings.TrimSpace(stdout)
 	if branch == "HEAD" {
-		return "", nil // Detached
+		return "", nil // Detached HEAD
 	}
 	return branch, nil
 }
 
+func (s *Service) hasCommitsUnlocked(ctx context.Context, projectPath string) (bool, error) {
+	_, _, err := s.execUnlocked(ctx, projectPath, []string{"rev-parse", "--verify", "--quiet", "HEAD"}, &ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *Service) hasUpstreamUnlocked(ctx context.Context, projectPath string) (bool, error) {
+	stdout, _, err := s.execUnlocked(ctx, projectPath, []string{"rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"}, &ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return false, nil
+	}
+	return strings.TrimSpace(stdout) != "", nil
+}
+
 // GetRemoteInfo returns remote URL and whether remote is configured.
 func (s *Service) GetRemoteInfo(ctx context.Context, projectPath, remote string) (string, bool, error) {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
+	return s.getRemoteInfoUnlocked(ctx, projectPath, remote)
+}
+
+func (s *Service) getRemoteInfoUnlocked(ctx context.Context, projectPath, remote string) (string, bool, error) {
 	if remote == "" {
 		remote = "origin"
 	}
-	stdout, _, err := s.Exec(ctx, projectPath, []string{"remote", "get-url", remote}, nil)
+	stdout, _, err := s.execUnlocked(ctx, projectPath, []string{"remote", "get-url", remote}, nil)
 	if err != nil {
 		return "", false, nil
 	}
-	url := strings.TrimSpace(stdout)
-	return url, url != "", nil
+	remoteURL := strings.TrimSpace(stdout)
+	return remoteURL, remoteURL != "", nil
 }
 
 // GetLastCommit returns summary info of HEAD.
 func (s *Service) GetLastCommit(ctx context.Context, projectPath string) (*models.LastCommit, error) {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	sep := "\x1f"
 	format := fmt.Sprintf("%%H%s%%s%s%%an%s%%cr%s%%ci", sep, sep, sep, sep)
-	stdout, _, err := s.Exec(ctx, projectPath, []string{"log", "-1", fmt.Sprintf("--format=%s", format)}, &ExecOptions{Timeout: 5 * time.Second})
+	stdout, _, err := s.execUnlocked(ctx, projectPath, []string{"log", "-1", fmt.Sprintf("--format=%s", format)}, &ExecOptions{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, err
 	}
@@ -465,9 +769,8 @@ func (s *Service) DetectSensitiveFiles(ctx context.Context, projectPath string, 
 				foundMap[p] = true
 			}
 		} else {
-			// Check if ignored using git check-ignore --stdin
 			input := strings.Join(present, "\n") + "\n"
-			stdout, _, _ := s.Exec(ctx, projectPath, []string{"check-ignore", "--stdin"}, &ExecOptions{
+			stdout, _, _ := s.execUnlocked(ctx, projectPath, []string{"check-ignore", "--stdin"}, &ExecOptions{
 				Stdin: strings.NewReader(input),
 			})
 			ignoredLines := strings.Split(stdout, "\n")
@@ -486,10 +789,11 @@ func (s *Service) DetectSensitiveFiles(ctx context.Context, projectPath string, 
 		}
 	}
 
-	var result []string
+	result := make([]string, 0, len(foundMap))
 	for k := range foundMap {
 		result = append(result, k)
 	}
+	sort.Strings(result)
 	return result
 }
 
@@ -498,6 +802,12 @@ func (s *Service) AddSensitiveToGitIgnore(projectPath string, files []string) er
 	if len(files) == 0 {
 		return nil
 	}
+	unlock, err := s.lockRepo(context.Background(), projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	gitignorePath := filepath.Join(projectPath, ".gitignore")
 	var existingContent string
 	if data, err := os.ReadFile(gitignorePath); err == nil {
@@ -512,7 +822,6 @@ func (s *Service) AddSensitiveToGitIgnore(projectPath string, files []string) er
 
 	var toAdd []string
 	for _, f := range files {
-		// Store normalized slash paths in gitignore
 		clean := filepath.ToSlash(f)
 		if !lineMap[clean] && !lineMap["/"+clean] {
 			toAdd = append(toAdd, clean)
@@ -525,7 +834,7 @@ func (s *Service) AddSensitiveToGitIgnore(projectPath string, files []string) er
 
 	f, err := os.OpenFile(gitignorePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
-		return err
+		return fmt.Errorf(".gitignore dosyası açılamadı: %w", err)
 	}
 	defer f.Close()
 
@@ -538,8 +847,10 @@ func (s *Service) AddSensitiveToGitIgnore(projectPath string, files []string) er
 		buf.WriteString(a + "\n")
 	}
 
-	_, err = f.Write(buf.Bytes())
-	return err
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		return fmt.Errorf(".gitignore dosyasına yazılamadı: %w", err)
+	}
+	return nil
 }
 
 // DetectTechStack inspects directory files to recognize framework/technology stack.
@@ -693,17 +1004,25 @@ out/
 
 // CreateGitIgnore creates or enriches .gitignore with appropriate template rules.
 func (s *Service) CreateGitIgnore(projectPath string, stack models.TechStack) error {
+	unlock, err := s.lockRepo(context.Background(), projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	p := filepath.Join(projectPath, ".gitignore")
 	template := s.GetGitIgnoreTemplate(stack)
 
 	if _, err := os.Stat(p); os.IsNotExist(err) {
-		return os.WriteFile(p, []byte(strings.TrimSpace(template)+"\n"), 0644)
+		if err := os.WriteFile(p, []byte(strings.TrimSpace(template)+"\n"), 0644); err != nil {
+			return fmt.Errorf(".gitignore oluşturulamadı: %w", err)
+		}
+		return nil
 	}
 
-	// Append missing rules
 	existingData, err := os.ReadFile(p)
 	if err != nil {
-		return err
+		return fmt.Errorf(".gitignore okunamadı: %w", err)
 	}
 	existingStr := string(existingData)
 	lines := strings.Split(existingStr, "\n")
@@ -724,10 +1043,17 @@ func (s *Service) CreateGitIgnore(projectPath string, stack models.TechStack) er
 	if len(toAppend) > 0 {
 		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0644)
 		if err != nil {
-			return err
+			return fmt.Errorf(".gitignore güncelleme için açılamadı: %w", err)
 		}
 		defer f.Close()
-		f.WriteString("\n# Additional Rules\n" + strings.Join(toAppend, "\n") + "\n")
+
+		prefix := "\n# Additional Rules\n"
+		if len(existingStr) > 0 && !strings.HasSuffix(existingStr, "\n") {
+			prefix = "\n" + prefix
+		}
+		if _, err := f.WriteString(prefix + strings.Join(toAppend, "\n") + "\n"); err != nil {
+			return fmt.Errorf(".gitignore dosyasına ekleme yapılamadı: %w", err)
+		}
 	}
 
 	return nil
@@ -767,12 +1093,9 @@ func (s *Service) CheckOversizedFiles(projectPath string, limit int64) []string 
 // SanitizeRepoName normalizes a string into a valid GitHub repository slug.
 func (s *Service) SanitizeRepoName(name string) string {
 	raw := strings.TrimSpace(name)
-	re := regexp.MustCompile(`\s+`)
-	slug := re.ReplaceAllString(raw, "-")
-	reInvalid := regexp.MustCompile(`[^a-zA-Z0-9._-]`)
-	slug = reInvalid.ReplaceAllString(slug, "")
-	reDashes := regexp.MustCompile(`-{2,}`)
-	slug = reDashes.ReplaceAllString(slug, "-")
+	slug := reWhitespace.ReplaceAllString(raw, "-")
+	slug = reInvalidRepoChars.ReplaceAllString(slug, "")
+	slug = reMultiDash.ReplaceAllString(slug, "-")
 	slug = strings.Trim(slug, "._-")
 	if len(slug) > 100 {
 		slug = slug[:100]
@@ -786,48 +1109,161 @@ func (s *Service) SanitizeRepoName(name string) string {
 
 // InitRepo initializes a new Git repository and sets the default branch to 'main'.
 func (s *Service) InitRepo(ctx context.Context, projectPath string) error {
-	_ = os.MkdirAll(projectPath, 0755)
-	_, _, err := s.Exec(ctx, projectPath, []string{"init"}, nil)
+	unlock, err := s.lockRepo(ctx, projectPath)
 	if err != nil {
 		return err
 	}
-	_, _, _ = s.Exec(ctx, projectPath, []string{"branch", "-M", "main"}, nil)
+	defer unlock()
+
+	if err := os.MkdirAll(projectPath, 0755); err != nil {
+		return fmt.Errorf("proje klasörü oluşturulamadı: %w", err)
+	}
+	if _, err := s.ValidateGitBinary(); err != nil {
+		return err
+	}
+
+	_, _, err = s.execUnlocked(ctx, projectPath, []string{"init"}, nil)
+	if err != nil {
+		return fmt.Errorf("git init başarısız: %w", err)
+	}
+	if _, _, err := s.execUnlocked(ctx, projectPath, []string{"branch", "-M", "main"}, nil); err != nil {
+		return fmt.Errorf("varsayılan branch 'main' olarak ayarlanamadı: %w", err)
+	}
 	return nil
 }
 
-// AddRemote attaches a remote URL.
+// AddRemote attaches or updates a remote URL.
 func (s *Service) AddRemote(ctx context.Context, projectPath, name, remoteURL string) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.addRemoteUnlocked(ctx, projectPath, name, remoteURL)
+}
+
+func (s *Service) addRemoteUnlocked(ctx context.Context, projectPath, name, remoteURL string) error {
 	if name == "" {
 		name = "origin"
 	}
-	// Check if already exists
-	_, _, err := s.Exec(ctx, projectPath, []string{"remote", "get-url", name}, nil)
-	if err == nil {
-		_, _, err = s.Exec(ctx, projectPath, []string{"remote", "set-url", name, remoteURL}, nil)
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
 		return err
 	}
-	_, _, err = s.Exec(ctx, projectPath, []string{"remote", "add", name, remoteURL}, nil)
-	return err
+	_, _, err := s.execUnlocked(ctx, projectPath, []string{"remote", "get-url", name}, nil)
+	if err == nil {
+		_, _, err = s.execUnlocked(ctx, projectPath, []string{"remote", "set-url", name, remoteURL}, nil)
+		if err != nil {
+			return fmt.Errorf("remote URL güncellenemedi (%s): %w", name, err)
+		}
+		return nil
+	}
+	_, _, err = s.execUnlocked(ctx, projectPath, []string{"remote", "add", name, remoteURL}, nil)
+	if err != nil {
+		return fmt.Errorf("remote eklenemedi (%s): %w", name, err)
+	}
+	return nil
 }
 
 // Add stages files.
 func (s *Service) Add(ctx context.Context, projectPath string, patterns ...string) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.addUnlocked(ctx, projectPath, patterns...)
+}
+
+func (s *Service) addUnlocked(ctx context.Context, projectPath string, patterns ...string) error {
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return err
+	}
 	args := append([]string{"add"}, patterns...)
-	_, _, err := s.Exec(ctx, projectPath, args, nil)
-	return err
+	stdout, stderr, err := s.execUnlocked(ctx, projectPath, args, nil)
+	if err != nil {
+		return s.translateGitError("Dosya ekleme (git add)", err, stdout, stderr)
+	}
+	return nil
 }
 
 // Commit creates a new commit.
 func (s *Service) Commit(ctx context.Context, projectPath, message string) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.commitUnlocked(ctx, projectPath, message)
+}
+
+func (s *Service) commitUnlocked(ctx context.Context, projectPath, message string) error {
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return err
+	}
 	msg := strings.TrimSpace(message)
 	if msg == "" {
 		msg = "Update project files"
 	}
-	_, _, err := s.Exec(ctx, projectPath, []string{"commit", "-m", msg}, nil)
-	return err
+	stdout, stderr, err := s.execUnlocked(ctx, projectPath, []string{"commit", "-m", msg}, nil)
+	if err != nil {
+		return s.translateGitError("Commit oluşturma", err, stdout, stderr)
+	}
+	return nil
 }
 
-// Push performs an authenticated push with automatic safe rebase fallback.
+// StageCommitAndPush atomically validates, stages, commits (if needed), and pushes under a single repo lock.
+func (s *Service) StageCommitAndPush(
+	ctx context.Context,
+	projectPath string,
+	remote string,
+	commitMsg string,
+	token string,
+	username string,
+	onProgress func(message string, percent int),
+) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return err
+	}
+
+	if conflicts, inProgress := s.detectExistingConflictsUnlocked(ctx, projectPath); len(conflicts) > 0 || inProgress {
+		return &ConflictError{Files: conflicts, Aborted: false}
+	}
+
+	if err := s.addUnlocked(ctx, projectPath, "-A"); err != nil {
+		return err
+	}
+
+	statusV2, err := s.getStatusV2Unlocked(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+
+	hasStaged := false
+	for _, f := range statusV2.Files {
+		if f.Staged {
+			hasStaged = true
+			break
+		}
+	}
+
+	if hasStaged {
+		if err := s.commitUnlocked(ctx, projectPath, commitMsg); err != nil {
+			return err
+		}
+	} else if !statusV2.HasCommits {
+		return fmt.Errorf("%w: boş klasörde commit edilecek dosya bulunamadı", ErrNoCommits)
+	}
+
+	return s.pushUnlocked(ctx, projectPath, remote, token, username, onProgress)
+}
+
+// Push performs an authenticated push with automatic upstream setup and safe rebase fallback.
 func (s *Service) Push(
 	ctx context.Context,
 	projectPath string,
@@ -836,82 +1272,15 @@ func (s *Service) Push(
 	username string,
 	onProgress func(message string, percent int),
 ) error {
-	if remote == "" {
-		remote = "origin"
-	}
-
-	branch, err := s.GetBranch(ctx, projectPath)
-	if err != nil || branch == "" {
-		return fmt.Errorf("cannot push detached HEAD; checkout a branch first")
-	}
-
-	authArgs := s.BuildAuthArgs(token, username)
-	refspec := fmt.Sprintf("%s:refs/heads/%s", branch, branch)
-
-	doPush := func() error {
-		pushArgs := append(authArgs, "push", "-u", remote, refspec)
-		opts := &ExecOptions{
-			Timeout: NetworkTimeout,
-			OnStderr: func(line string) {
-				if onProgress == nil {
-					return
-				}
-				if strings.Contains(line, "Writing objects:") {
-					re := regexp.MustCompile(`Writing objects:\s+(\d+)%`)
-					m := re.FindStringSubmatch(line)
-					if len(m) == 2 {
-						pct, _ := strconv.Atoi(m[1])
-						onProgress(fmt.Sprintf("Uploading to GitHub (%d%%)...", pct), 80+pct/5)
-					}
-				} else if strings.Contains(line, "Compressing objects:") {
-					onProgress("Compressing objects...", 75)
-				} else if strings.Contains(line, "Counting objects:") {
-					onProgress("Counting objects...", 70)
-				} else if strings.Contains(line, "Everything up-to-date") {
-					onProgress("Everything up-to-date", 100)
-				}
-			},
-		}
-		_, _, err := s.Exec(ctx, projectPath, pushArgs, opts)
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
 		return err
 	}
-
-	err = doPush()
-	if err == nil {
-		if onProgress != nil {
-			onProgress("Push completed successfully!", 100)
-		}
-		return nil
-	}
-
-	rawErr := strings.ToLower(err.Error())
-	isNonFastForward := strings.Contains(rawErr, "non-fast-forward") ||
-		strings.Contains(rawErr, "fetch first") ||
-		strings.Contains(rawErr, "updates were rejected")
-
-	if !isNonFastForward {
-		return err
-	}
-
-	// Automatic safe pull --rebase fallback
-	if onProgress != nil {
-		onProgress("Remote changes detected. Synchronizing with rebase...", 85)
-	}
-
-	pullErr := s.Pull(ctx, projectPath, remote, token, username, onProgress)
-	if pullErr != nil {
-		return fmt.Errorf("rebase failed: %w (original push rejection: %v)", pullErr, err)
-	}
-
-	if onProgress != nil {
-		onProgress("Retrying push to GitHub...", 90)
-	}
-
-	return doPush()
+	defer unlock()
+	return s.pushUnlocked(ctx, projectPath, remote, token, username, onProgress)
 }
 
-// Pull performs an authenticated pull with --rebase and --autostash.
-func (s *Service) Pull(
+func (s *Service) pushUnlocked(
 	ctx context.Context,
 	projectPath string,
 	remote string,
@@ -923,13 +1292,190 @@ func (s *Service) Pull(
 		remote = "origin"
 	}
 
-	branch, err := s.GetBranch(ctx, projectPath)
-	if err != nil || branch == "" {
-		return fmt.Errorf("cannot pull in detached HEAD")
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return err
+	}
+
+	if _, hasRemote, _ := s.getRemoteInfoUnlocked(ctx, projectPath, remote); !hasRemote {
+		return fmt.Errorf("%w: '%s' uzak deposu tanımlı değil. Önce uzak depo bağlayın veya 'c' ile GitHub'da oluşturun", ErrNoRemote, remote)
+	}
+
+	branch, err := s.getBranchUnlocked(ctx, projectPath)
+	if err != nil {
+		return fmt.Errorf("mevcut branch okunamadı: %w", err)
+	}
+	if branch == "" {
+		return fmt.Errorf("%w: push yapabilmek için önce bir branch'e geçin (ör. git checkout main)", ErrDetachedHEAD)
+	}
+
+	hasCommits, _ := s.hasCommitsUnlocked(ctx, projectPath)
+	if !hasCommits {
+		return fmt.Errorf("%w: push yapmadan önce değişiklikleri ekleyip en az bir commit oluşturun", ErrNoCommits)
+	}
+
+	if conflicts, inProgress := s.detectExistingConflictsUnlocked(ctx, projectPath); len(conflicts) > 0 || inProgress {
+		return &ConflictError{Files: conflicts, Aborted: false}
+	}
+
+	hasUpstream, _ := s.hasUpstreamUnlocked(ctx, projectPath)
+	authArgs := s.BuildAuthArgs(token, username)
+
+	doPush := func() (string, string, error) {
+		var pushArgs []string
+		pushArgs = append(pushArgs, authArgs...)
+		if !hasUpstream {
+			if onProgress != nil {
+				onProgress(fmt.Sprintf("Upstream ayarlanıyor: %s/%s...", remote, branch), 65)
+			}
+			pushArgs = append(pushArgs, "push", "-u", "--progress", remote, branch)
+		} else {
+			pushArgs = append(pushArgs, "push", "--progress", remote, branch)
+		}
+
+		opts := &ExecOptions{
+			Timeout: NetworkTimeout,
+			OnStderr: func(line string) {
+				if onProgress == nil {
+					return
+				}
+				if strings.Contains(line, "Writing objects:") {
+					m := reWritingObjects.FindStringSubmatch(line)
+					if len(m) == 2 {
+						pct, _ := strconv.Atoi(m[1])
+						onProgress(fmt.Sprintf("GitHub'a yükleniyor (%d%%)...", pct), 80+pct/5)
+					}
+				} else if strings.Contains(line, "Compressing objects:") {
+					onProgress("Nesneler sıkıştırılıyor...", 75)
+				} else if strings.Contains(line, "Counting objects:") {
+					onProgress("Nesneler sayılıyor...", 70)
+				} else if strings.Contains(line, "Everything up-to-date") {
+					onProgress("Tüm değişiklikler güncel", 100)
+				}
+			},
+		}
+		return s.execUnlocked(ctx, projectPath, pushArgs, opts)
+	}
+
+	stdout, stderr, err := doPush()
+	if err == nil {
+		if onProgress != nil {
+			onProgress("Push işlemi başarıyla tamamlandı!", 100)
+		}
+		return nil
+	}
+
+	rawErr := strings.ToLower(err.Error() + " " + stderr)
+	isNonFastForward := strings.Contains(rawErr, "non-fast-forward") ||
+		strings.Contains(rawErr, "fetch first") ||
+		strings.Contains(rawErr, "updates were rejected")
+
+	if !isNonFastForward {
+		return s.translateGitError("Push", err, stdout, stderr)
+	}
+
+	// Automatic safe pull --rebase fallback (single attempt; stops cleanly on conflict)
+	if onProgress != nil {
+		onProgress("Uzak depoda yeni değişiklikler tespit edildi. Rebase ile senkronize ediliyor...", 85)
+	}
+
+	pullErr := s.pullUnlocked(ctx, projectPath, remote, token, username, onProgress)
+	if pullErr != nil {
+		return fmt.Errorf("push reddedildi ve otomatik rebase durduruldu: %w", pullErr)
+	}
+
+	if onProgress != nil {
+		onProgress("Push yeniden deneniyor...", 90)
+	}
+
+	stdout2, stderr2, err2 := doPush()
+	if err2 != nil {
+		return s.translateGitError("Push", err2, stdout2, stderr2)
+	}
+	if onProgress != nil {
+		onProgress("Push işlemi başarıyla tamamlandı!", 100)
+	}
+	return nil
+}
+
+// Pull performs a safe authenticated pull with pre-flight dirty/conflict checks.
+func (s *Service) Pull(
+	ctx context.Context,
+	projectPath string,
+	remote string,
+	token string,
+	username string,
+	onProgress func(message string, percent int),
+) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.pullUnlocked(ctx, projectPath, remote, token, username, onProgress)
+}
+
+func (s *Service) pullUnlocked(
+	ctx context.Context,
+	projectPath string,
+	remote string,
+	token string,
+	username string,
+	onProgress func(message string, percent int),
+) error {
+	if remote == "" {
+		remote = "origin"
+	}
+
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return err
+	}
+
+	if _, hasRemote, _ := s.getRemoteInfoUnlocked(ctx, projectPath, remote); !hasRemote {
+		return fmt.Errorf("%w: '%s' uzak deposu tanımlı değil", ErrNoRemote, remote)
+	}
+
+	branch, err := s.getBranchUnlocked(ctx, projectPath)
+	if err != nil {
+		return fmt.Errorf("mevcut branch okunamadı: %w", err)
+	}
+	if branch == "" {
+		return fmt.Errorf("%w: pull yapabilmek için önce bir branch'e geçin", ErrDetachedHEAD)
+	}
+
+	// 1. Pre-flight check: abort immediately if repository already has conflicts or active merge/rebase.
+	if conflicts, inProgress := s.detectExistingConflictsUnlocked(ctx, projectPath); len(conflicts) > 0 || inProgress {
+		return &ConflictError{Files: conflicts, Aborted: false}
+	}
+
+	// 2. Check git status --porcelain for uncommitted tracked/staged local changes.
+	statusV2, statusErr := s.getStatusV2Unlocked(ctx, projectPath)
+	if statusErr != nil {
+		return statusErr
+	}
+
+	var dirtyTracked []string
+	for _, f := range statusV2.Files {
+		if f.Status == "U" {
+			return &ConflictError{Files: []string{f.Path}, Aborted: false}
+		}
+		if f.Status != "??" {
+			dirtyTracked = append(dirtyTracked, f.Path)
+		}
+	}
+	if len(dirtyTracked) > 0 {
+		return fmt.Errorf("%w (%s) — pull öncesinde bu değişiklikleri commit'leyin veya stash'leyin",
+			ErrDirtyWorkingTree, strings.Join(dirtyTracked, ", "))
 	}
 
 	authArgs := s.BuildAuthArgs(token, username)
-	pullArgs := append(authArgs, "pull", "--rebase", "--autostash", remote, branch)
+	var pullArgs []string
+	pullArgs = append(pullArgs, authArgs...)
+	if statusV2.HasCommits {
+		pullArgs = append(pullArgs, "pull", "--rebase", "--progress", remote, branch)
+	} else {
+		// Unborn branch (0 commits) does not support --rebase.
+		pullArgs = append(pullArgs, "pull", "--progress", remote, branch)
+	}
 
 	opts := &ExecOptions{
 		Timeout: NetworkTimeout,
@@ -940,15 +1486,180 @@ func (s *Service) Pull(
 		},
 	}
 
-	_, _, err = s.Exec(ctx, projectPath, pullArgs, opts)
-	return err
+	stdout, stderr, pullErr := s.execUnlocked(ctx, projectPath, pullArgs, opts)
+	if pullErr == nil {
+		return nil
+	}
+
+	// 3. Detect if pull caused merge/rebase conflicts; capture exact conflicted files and abort cleanly.
+	if isConflictOutput(stdout, stderr, pullErr) || s.hasInProgressMergeOrRebase(projectPath) {
+		conflictFiles := s.collectConflictFilesUnlocked(ctx, projectPath, stdout+"\n"+stderr)
+		aborted := s.abortInProgressMergeOrRebase(ctx, projectPath)
+		return &ConflictError{
+			Files:   conflictFiles,
+			Aborted: aborted,
+			Err:     pullErr,
+		}
+	}
+
+	return s.translateGitError("Pull", pullErr, stdout, stderr)
 }
 
-// SanitizeCloneURL removes embedded credentials from an HTTPS URL.
+func (s *Service) detectExistingConflictsUnlocked(ctx context.Context, projectPath string) ([]string, bool) {
+	inProgress := s.hasInProgressMergeOrRebase(projectPath)
+	statusV2, err := s.getStatusV2Unlocked(ctx, projectPath)
+	if err != nil {
+		return nil, inProgress
+	}
+	var conflicts []string
+	for _, f := range statusV2.Files {
+		if f.Status == "U" {
+			conflicts = append(conflicts, f.Path)
+		}
+	}
+	return conflicts, inProgress
+}
+
+func (s *Service) hasInProgressMergeOrRebase(projectPath string) bool {
+	gitDir := s.resolveGitDir(projectPath)
+	markers := []string{"MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD"}
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(gitDir, m)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) resolveGitDir(projectPath string) string {
+	dotGit := filepath.Join(projectPath, ".git")
+	info, err := os.Stat(dotGit)
+	if err == nil && info.IsDir() {
+		return dotGit
+	}
+	if err == nil && info.Mode().IsRegular() {
+		data, readErr := os.ReadFile(dotGit)
+		if readErr == nil {
+			line := strings.TrimSpace(string(data))
+			if strings.HasPrefix(line, "gitdir:") {
+				target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+				if filepath.IsAbs(target) {
+					return target
+				}
+				return filepath.Join(projectPath, target)
+			}
+		}
+	}
+	return dotGit
+}
+
+func (s *Service) collectConflictFilesUnlocked(ctx context.Context, projectPath, output string) []string {
+	seen := make(map[string]bool)
+	var files []string
+	addFile := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p != "" && p != "." && !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+
+	if statusV2, err := s.getStatusV2Unlocked(ctx, projectPath); err == nil && statusV2 != nil {
+		for _, f := range statusV2.Files {
+			if f.Status == "U" {
+				addFile(f.Path)
+			}
+		}
+	}
+
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if m := reConflictInFile.FindStringSubmatch(line); len(m) == 2 {
+			addFile(m[1])
+		} else if m := reConflictDelFile.FindStringSubmatch(line); len(m) == 2 {
+			addFile(m[1])
+		}
+	}
+
+	sort.Strings(files)
+	return files
+}
+
+func (s *Service) abortInProgressMergeOrRebase(ctx context.Context, projectPath string) bool {
+	gitDir := s.resolveGitDir(projectPath)
+	aborted := false
+
+	if _, err := os.Stat(filepath.Join(gitDir, "rebase-merge")); err == nil {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"rebase", "--abort"}, &ExecOptions{Timeout: 15 * time.Second}); err == nil {
+			aborted = true
+		}
+	} else if _, err := os.Stat(filepath.Join(gitDir, "rebase-apply")); err == nil {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"rebase", "--abort"}, &ExecOptions{Timeout: 15 * time.Second}); err == nil {
+			aborted = true
+		}
+	} else if _, err := os.Stat(filepath.Join(gitDir, "MERGE_HEAD")); err == nil {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"merge", "--abort"}, &ExecOptions{Timeout: 15 * time.Second}); err == nil {
+			aborted = true
+		}
+	}
+	return aborted
+}
+
+func isConflictOutput(stdout, stderr string, err error) bool {
+	combined := strings.ToLower(stdout + "\n" + stderr)
+	if err != nil {
+		combined += "\n" + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "conflict") ||
+		strings.Contains(combined, "unmerged files") ||
+		strings.Contains(combined, "fix conflicts") ||
+		strings.Contains(combined, "could not apply")
+}
+
+func (s *Service) translateGitError(action string, err error, stdout, stderr string) error {
+	combined := strings.ToLower(strings.TrimSpace(stderr + "\n" + stdout + "\n" + err.Error()))
+	switch {
+	case strings.Contains(combined, "index.lock"):
+		return fmt.Errorf("%s başarısız: .git/index.lock kilit dosyası çakışması oluştu; başka bir Git/IDE işlemi çalışmadığından emin olun: %w", action, err)
+	case strings.Contains(combined, "authentication failed") ||
+		strings.Contains(combined, "could not read username") ||
+		strings.Contains(combined, "terminal prompts disabled") ||
+		strings.Contains(combined, "invalid username or token") ||
+		strings.Contains(combined, "permission denied (publickey)") ||
+		strings.Contains(combined, "403") ||
+		strings.Contains(combined, "401"):
+		return fmt.Errorf("%s başarısız: GitHub kimlik doğrulaması reddedildi. 't' tuşuyla geçerli bir Personal Access Token (PAT) girin veya SSH anahtarınızı kontrol edin: %w", action, err)
+	case strings.Contains(combined, "repository not found") ||
+		strings.Contains(combined, "does not appear to be a git repository"):
+		return fmt.Errorf("%s başarısız: Uzak depo bulunamadı veya erişim yetkiniz yok. Remote URL'yi kontrol edin ya da 'c' ile GitHub'da oluşturun: %w", action, err)
+	case strings.Contains(combined, "could not resolve host") ||
+		strings.Contains(combined, "failed to connect") ||
+		strings.Contains(combined, "network is unreachable") ||
+		strings.Contains(combined, "timed out") ||
+		strings.Contains(combined, "connection reset"):
+		return fmt.Errorf("%s başarısız: Ağ bağlantısı veya zaman aşımı hatası. İnternet bağlantınızı kontrol edip tekrar deneyin: %w", action, err)
+	case strings.Contains(combined, "would be overwritten by merge") ||
+		strings.Contains(combined, "would be overwritten by checkout"):
+		return fmt.Errorf("%s başarısız: Yerel değişiklikler veya takipsiz dosyalar uzak güncellemelerle çakışıyor; önce commit veya stash yapın: %w", action, err)
+	case strings.Contains(combined, "author identity unknown") ||
+		strings.Contains(combined, "please tell me who you are"):
+		return fmt.Errorf("%s başarısız: Git yazar kimliği (user.name / user.email) ayarlı değil. 'git config --global user.name' ve 'user.email' tanımlayın: %w", action, err)
+	case strings.Contains(combined, "nothing to commit"):
+		return fmt.Errorf("%s: Commit edilecek yeni değişiklik bulunmuyor: %w", action, err)
+	default:
+		return fmt.Errorf("%s başarısız oldu: %w", action, err)
+	}
+}
+
+// SanitizeCloneURL removes embedded credentials from an HTTP/HTTPS URL while leaving local paths untouched.
 func (s *Service) SanitizeCloneURL(rawURL string) string {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {
 		return ""
+	}
+	lower := strings.ToLower(raw)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return raw
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -958,28 +1669,7 @@ func (s *Service) SanitizeCloneURL(rawURL string) string {
 	return u.String()
 }
 
-// BuildAuthCloneURL embeds authentication into an HTTPS clone URL safely in memory.
-func (s *Service) BuildAuthCloneURL(rawURL, token, username string) string {
-	tok := strings.TrimSpace(token)
-	if tok == "" {
-		return rawURL
-	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return rawURL
-	}
-	if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
-		return rawURL
-	}
-	user := strings.TrimSpace(username)
-	if user == "" {
-		user = "x-access-token"
-	}
-	u.User = url.UserPassword(user, tok)
-	return u.String()
-}
-
-// Clone clones an authenticated repository into targetDir.
+// Clone clones an authenticated repository into targetDir without passing plaintext tokens in URL args.
 func (s *Service) Clone(
 	ctx context.Context,
 	cloneURL string,
@@ -989,33 +1679,42 @@ func (s *Service) Clone(
 	onProgress func(message string, percent int),
 ) error {
 	if strings.TrimSpace(cloneURL) == "" {
-		return fmt.Errorf("clone URL cannot be empty")
+		return fmt.Errorf("klonlanacak URL boş olamaz")
 	}
+	if _, err := s.ValidateGitBinary(); err != nil {
+		return err
+	}
+
 	cleanDir := filepath.Clean(targetDir)
+	unlock, err := s.lockRepo(ctx, cleanDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	parent := filepath.Dir(cleanDir)
 	if err := os.MkdirAll(parent, 0755); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
+		return fmt.Errorf("hedef üst klasörü oluşturulamadı: %w", err)
 	}
 
 	cleanURL := s.SanitizeCloneURL(cloneURL)
-	execCloneURL := cloneURL
-	if token != "" && strings.HasPrefix(strings.ToLower(cloneURL), "http") {
-		execCloneURL = s.BuildAuthCloneURL(cloneURL, token, username)
+	var authArgs []string
+	lowerURL := strings.ToLower(cleanURL)
+	if strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://") {
+		authArgs = s.BuildAuthArgs(token, username)
 	}
 
-	authArgs := s.BuildAuthArgs(token, username)
-	cloneArgs := append(authArgs, "clone", "--progress", execCloneURL, cleanDir)
+	cloneArgs := append(authArgs, "clone", "--progress", cleanURL, cleanDir)
 
 	opts := &ExecOptions{
 		Timeout: NetworkTimeout,
 		OnStderr: func(line string) {
 			if onProgress != nil {
 				if strings.Contains(line, "Receiving objects:") {
-					re := regexp.MustCompile(`Receiving objects:\s+(\d+)%`)
-					m := re.FindStringSubmatch(line)
+					m := reReceivingObjects.FindStringSubmatch(line)
 					if len(m) == 2 {
 						pct, _ := strconv.Atoi(m[1])
-						onProgress(fmt.Sprintf("Receiving objects (%d%%)...", pct), 40+pct/2)
+						onProgress(fmt.Sprintf("Nesneler indiriliyor (%d%%)...", pct), 40+pct/2)
 					}
 				} else {
 					onProgress(line, 30)
@@ -1024,12 +1723,14 @@ func (s *Service) Clone(
 		},
 	}
 
-	_, _, err := s.Exec(ctx, parent, cloneArgs, opts)
+	stdout, stderr, err := s.execUnlocked(ctx, parent, cloneArgs, opts)
 	if err != nil {
-		return err
+		return s.translateGitError("Klonlama (git clone)", err, stdout, stderr)
 	}
 
-	// Reset origin remote in .git/config to the clean URL so no in-memory credentials remain stored on disk
-	_ = s.AddRemote(ctx, cleanDir, "origin", cleanURL)
+	// Ensure stored origin remote URL has no embedded credentials.
+	if err := s.addRemoteUnlocked(ctx, cleanDir, "origin", cleanURL); err != nil {
+		return fmt.Errorf("klonlama tamamlandı ancak origin remote URL doğrulanamadı: %w", err)
+	}
 	return nil
 }

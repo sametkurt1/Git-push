@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -18,6 +19,21 @@ import (
 )
 
 const Version = "2.0.0"
+
+func resolveTargetDir(dirFlag, lastScanned string) (string, error) {
+	targetDir := strings.TrimSpace(dirFlag)
+	if targetDir == "" {
+		targetDir = strings.TrimSpace(lastScanned)
+	}
+	if targetDir == "" {
+		absDir, err := filepath.Abs(".")
+		if err != nil {
+			return "", fmt.Errorf("çalışma dizini çözümlenemedi: %w", err)
+		}
+		targetDir = absDir
+	}
+	return filepath.Clean(targetDir), nil
+}
 
 func main() {
 	dirFlag := flag.String("dir", "", "Base directory to scan projects")
@@ -36,7 +52,7 @@ func main() {
 	// 1. Initialize configuration manager
 	cfgMgr, err := config.NewManager()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Yapılandırma başlatılamadı: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -50,12 +66,15 @@ func main() {
 
 	// Handle headless scan CLI mode
 	if *scanOnly {
-		targetDir := *dirFlag
-		if targetDir == "" {
-			targetDir = settings.LastScannedDir
+		if _, err := gitService.ValidateGitBinary(); err != nil {
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
+			os.Exit(1)
 		}
-		if targetDir == "" {
-			targetDir, _ = filepath.Abs(".")
+
+		targetDir, err := resolveTargetDir(*dirFlag, settings.LastScannedDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
+			os.Exit(1)
 		}
 
 		fmt.Printf("Scanning: %s\n", targetDir)
@@ -65,8 +84,10 @@ func main() {
 
 		var currentUser *models.GitHubUser
 		if settings.GitHubToken != "" {
-			u, _ := githubClient.VerifyToken(ctx, settings.GitHubToken)
-			if u != nil {
+			u, verifyErr := githubClient.VerifyToken(ctx, settings.GitHubToken)
+			if verifyErr != nil {
+				fmt.Fprintf(os.Stderr, "Uyarı: GitHub token doğrulanamadı: %v\n", verifyErr)
+			} else if u != nil {
 				currentUser = u
 				fmt.Printf("Authenticated as @%s\n", u.Login)
 			}
@@ -74,7 +95,7 @@ func main() {
 
 		projects, err := sc.ScanDirectory(ctx, targetDir, currentUser, settings.GitHubToken, true)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Scan failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Tarama başarısız: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -83,8 +104,14 @@ func main() {
 		for _, p := range projects {
 			fmt.Printf("%-24s [%-8s] Status: %-12s Changes: %-3d Ahead: %-2d Behind: %-2d\n",
 				p.Name, p.TechStack, p.Status, p.ChangesCount, p.AheadCount, p.BehindCount)
+			if p.Error != "" {
+				fmt.Printf("  ✖ ERROR: %s\n", p.Error)
+			}
 			if len(p.SensitiveFilesFound) > 0 {
 				fmt.Printf("  ⚠ SENSITIVE FILES FOUND: %v\n", p.SensitiveFilesFound)
+			}
+			if len(p.OversizedFiles) > 0 {
+				fmt.Printf("  ⚠ OVERSIZED FILES (>100MB): %v\n", p.OversizedFiles)
 			}
 		}
 		fmt.Println("--------------------------------------------------------------------------------")
@@ -93,25 +120,27 @@ func main() {
 
 	// Handle headless push CLI mode
 	if *pushDir != "" {
-		targetDir, _ := filepath.Abs(*pushDir)
+		if _, err := gitService.ValidateGitBinary(); err != nil {
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
+			os.Exit(1)
+		}
+
+		targetDir, err := filepath.Abs(*pushDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Proje yolu çözümlenemedi: %v\n", err)
+			os.Exit(1)
+		}
 		fmt.Printf("Pushing project at: %s\n", targetDir)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		// Stage & Commit
-		fmt.Println("Staging changes...")
-		_ = gitService.Add(ctx, targetDir, "-A")
-		fmt.Printf("Committing: '%s'...\n", *commitMsg)
-		_ = gitService.Commit(ctx, targetDir, *commitMsg)
-
-		// Push
-		fmt.Println("Pushing to remote...")
-		err := gitService.Push(ctx, targetDir, "origin", settings.GitHubToken, "", func(msg string, pct int) {
+		fmt.Printf("Staging, committing ('%s') & pushing to remote...\n", *commitMsg)
+		err = gitService.StageCommitAndPush(ctx, targetDir, "origin", *commitMsg, settings.GitHubToken, "", func(msg string, pct int) {
 			fmt.Printf("  [%3d%%] %s\n", pct, msg)
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Push failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Push başarısız: %v\n", err)
 			cfgMgr.LogActivity("push", targetDir, filepath.Base(targetDir), "failed", err.Error())
 			os.Exit(1)
 		}
@@ -123,16 +152,19 @@ func main() {
 
 	// Handle headless clone-missing CLI mode
 	if *cloneMissing {
-		targetDir := *dirFlag
-		if targetDir == "" {
-			targetDir = settings.LastScannedDir
-		}
-		if targetDir == "" {
-			targetDir, _ = filepath.Abs(".")
+		if _, err := gitService.ValidateGitBinary(); err != nil {
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
+			os.Exit(1)
 		}
 
-		if settings.GitHubToken == "" {
-			fmt.Fprintln(os.Stderr, "Error: GitHub Personal Access Token is required to clone missing repositories.")
+		targetDir, err := resolveTargetDir(*dirFlag, settings.LastScannedDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
+			os.Exit(1)
+		}
+
+		if strings.TrimSpace(settings.GitHubToken) == "" {
+			fmt.Fprintln(os.Stderr, "Hata: Eksik depoları klonlamak için GitHub Personal Access Token gereklidir.")
 			os.Exit(1)
 		}
 
@@ -141,16 +173,16 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer cancel()
 
-		var currentUser *models.GitHubUser
-		u, err := githubClient.VerifyToken(ctx, settings.GitHubToken)
-		if err == nil && u != nil {
-			currentUser = u
-			fmt.Printf("Authenticated as @%s\n", u.Login)
+		currentUser, err := githubClient.VerifyToken(ctx, settings.GitHubToken)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "GitHub token doğrulanamadı: %v\n", err)
+			os.Exit(1)
 		}
+		fmt.Printf("Authenticated as @%s\n", currentUser.Login)
 
 		missing, err := sc.FindMissingRepos(ctx, targetDir, settings.GitHubToken)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Hata: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -165,17 +197,13 @@ func main() {
 		}
 		fmt.Println("\nStarting concurrent cloning (3 workers)...")
 
-		userLogin := ""
-		if currentUser != nil {
-			userLogin = currentUser.Login
-		}
-
-		results := sc.CloneMissingRepos(ctx, targetDir, missing, settings.GitHubToken, userLogin, 3, func(repoName, status, message string, pct int, err error) {
-			if status == "started" {
+		results := sc.CloneMissingRepos(ctx, targetDir, missing, settings.GitHubToken, currentUser.Login, 3, func(repoName, status, message string, pct int, err error) {
+			switch status {
+			case "started":
 				fmt.Printf("  ▸ %s\n", message)
-			} else if status == "success" {
+			case "success":
 				fmt.Printf("  ✔ %s\n", message)
-			} else if status == "error" {
+			case "error":
 				fmt.Printf("  ✖ %s\n", message)
 			}
 		})
@@ -198,6 +226,9 @@ func main() {
 
 		fmt.Println("--------------------------------------------------------------------------------")
 		fmt.Printf("Cloning complete: %d succeeded, %d failed out of %d total.\n", succeeded, failed, len(missing))
+		if failed > 0 {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -211,7 +242,7 @@ func main() {
 	p := tea.NewProgram(model, tea.WithAltScreen())
 
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		fmt.Fprintf(os.Stderr, "TUI çalıştırılırken hata oluştu: %v\n", err)
 		os.Exit(1)
 	}
 }

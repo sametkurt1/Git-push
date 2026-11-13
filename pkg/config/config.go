@@ -2,8 +2,11 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +20,14 @@ const (
 	MaxHistoryLog = 200
 )
 
+var secretLogRegexes = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)https?://[^\s/@]+@github\.com`),
+	regexp.MustCompile(`(?i)AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+`),
+	regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._-]+`),
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{10,}`),
+}
+
 // Manager handles cross-platform configuration and audit logging.
 type Manager struct {
 	mu          sync.RWMutex
@@ -29,30 +40,48 @@ type Manager struct {
 
 // NewManager initializes the configuration directory based on portability rules and UserConfigDir.
 func NewManager() (*Manager, error) {
-	// 1. Check for portable directory (./data adjacent to the executable or current working directory)
 	exePath, err := os.Executable()
 	var baseDir string
 	if err == nil {
 		baseDir = filepath.Dir(exePath)
 	} else {
-		baseDir, _ = os.Getwd()
+		wd, wdErr := os.Getwd()
+		if wdErr != nil {
+			baseDir = "."
+		} else {
+			baseDir = wd
+		}
 	}
 
 	portableDir := filepath.Join(baseDir, "data")
-	dataDir := portableDir
-	isPortable := false
-
-	// Test if portable dir is writable
 	if isWritable(portableDir) {
-		isPortable = true
-	} else {
-		// Fallback to standard cross-platform user config directory
-		userConfig, err := os.UserConfigDir()
-		if err != nil {
-			userConfig, _ = os.UserHomeDir()
+		return newManagerWithDir(portableDir, true)
+	}
+
+	userConfig, err := os.UserConfigDir()
+	if err != nil {
+		homeDir, homeErr := os.UserHomeDir()
+		if homeErr != nil {
+			return nil, fmt.Errorf("kullanıcı yapılandırma dizini belirlenemedi: %w", err)
 		}
-		dataDir = filepath.Join(userConfig, AppName)
-		_ = os.MkdirAll(dataDir, 0755)
+		userConfig = homeDir
+	}
+
+	dataDir := filepath.Join(userConfig, AppName)
+	return newManagerWithDir(dataDir, false)
+}
+
+// NewManagerWithDir initializes a Manager rooted at a specific directory (useful for isolated tests).
+func NewManagerWithDir(dataDir string) (*Manager, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, fmt.Errorf("veri dizini boş olamaz")
+	}
+	return newManagerWithDir(filepath.Clean(dataDir), false)
+}
+
+func newManagerWithDir(dataDir string, isPortable bool) (*Manager, error) {
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return nil, fmt.Errorf("yapılandırma klasörü oluşturulamadı (%s): %w", dataDir, err)
 	}
 
 	mgr := &Manager{
@@ -67,13 +96,16 @@ func NewManager() (*Manager, error) {
 }
 
 func isWritable(dir string) bool {
-	_ = os.MkdirAll(dir, 0755)
-	testFile := filepath.Join(dir, ".write_test")
-	err := os.WriteFile(testFile, []byte("ok"), 0644)
-	if err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return false
 	}
-	_ = os.Remove(testFile)
+	testFile := filepath.Join(dir, ".write_test")
+	if err := os.WriteFile(testFile, []byte("ok"), 0644); err != nil {
+		return false
+	}
+	if err := os.Remove(testFile); err != nil {
+		return false
+	}
 	return true
 }
 
@@ -115,40 +147,53 @@ func (m *Manager) loadSettings() {
 	if loaded.DefaultVisibility == "" {
 		loaded.DefaultVisibility = defaults.DefaultVisibility
 	}
+	if loaded.CustomProjects == nil {
+		loaded.CustomProjects = []string{}
+	}
 
 	m.settings = &loaded
 }
 
-// GetSettings returns a clone of current settings.
+// GetSettings returns a defensive clone of current settings.
 func (m *Manager) GetSettings() models.AppSettings {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return *m.settings
+
+	if m.settings == nil {
+		return *m.getDefaultSettings()
+	}
+	clone := *m.settings
+	if m.settings.CustomProjects != nil {
+		clone.CustomProjects = append([]string(nil), m.settings.CustomProjects...)
+	}
+	return clone
 }
 
-// SaveSettings persists settings to disk.
+// SaveSettings persists settings to disk atomically.
 func (m *Manager) SaveSettings(settings models.AppSettings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.settings = &settings
-	data, err := json.MarshalIndent(settings, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(m.configPath), 0755); err != nil {
+		return fmt.Errorf("ayar dizini oluşturulamadı: %w", err)
+	}
+
+	clone := settings
+	if settings.CustomProjects != nil {
+		clone.CustomProjects = append([]string(nil), settings.CustomProjects...)
+	}
+
+	data, err := json.MarshalIndent(clone, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("ayarlar JSON formatına dönüştürülemedi: %w", err)
 	}
 
-	tmpFile := m.configPath + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
-		return err
+	if err := atomicWriteFile(m.configPath, data, 0600); err != nil {
+		return fmt.Errorf("ayarlar dosyasına yazılamadı: %w", err)
 	}
-	return os.Rename(tmpFile, m.configPath)
-}
 
-// GetDataDir returns the active configuration data directory.
-func (m *Manager) GetDataDir() string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.dataDir
+	m.settings = &clone
+	return nil
 }
 
 // IsPortable returns whether the application is running in portable data mode.
@@ -169,11 +214,13 @@ func (m *Manager) GetHistory() []models.ActivityLog {
 	}
 
 	var logs []models.ActivityLog
-	_ = json.Unmarshal(data, &logs)
+	if err := json.Unmarshal(data, &logs); err != nil {
+		return nil
+	}
 	return logs
 }
 
-// LogActivity appends a new activity log to history.json.
+// LogActivity appends a sanitized activity log entry to history.json atomically.
 func (m *Manager) LogActivity(action, projectPath, projectName, status, details string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -183,14 +230,15 @@ func (m *Manager) LogActivity(action, projectPath, projectName, status, details 
 		_ = json.Unmarshal(data, &logs)
 	}
 
+	now := time.Now()
 	newEntry := models.ActivityLog{
-		ID:          time.Now().Format("20060102150405.000"),
-		Timestamp:   time.Now(),
+		ID:          now.Format("20060102150405.000"),
+		Timestamp:   now,
 		Action:      action,
 		ProjectPath: projectPath,
 		ProjectName: projectName,
 		Status:      status,
-		Details:     details,
+		Details:     sanitizeLogDetails(details),
 	}
 
 	logs = append([]models.ActivityLog{newEntry}, logs...)
@@ -198,7 +246,32 @@ func (m *Manager) LogActivity(action, projectPath, projectName, status, details 
 		logs = logs[:MaxHistoryLog]
 	}
 
-	if data, err := json.MarshalIndent(logs, "", "  "); err == nil {
-		_ = os.WriteFile(m.historyPath, data, 0644)
+	data, err := json.MarshalIndent(logs, "", "  ")
+	if err != nil {
+		return
 	}
+	_ = atomicWriteFile(m.historyPath, data, 0600)
+}
+
+func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		return err
+	}
+	tmpFile := targetPath + ".tmp"
+	if err := os.WriteFile(tmpFile, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpFile, targetPath); err != nil {
+		_ = os.Remove(tmpFile)
+		return err
+	}
+	return nil
+}
+
+func sanitizeLogDetails(text string) string {
+	out := text
+	for _, re := range secretLogRegexes {
+		out = re.ReplaceAllString(out, "***")
+	}
+	return out
 }

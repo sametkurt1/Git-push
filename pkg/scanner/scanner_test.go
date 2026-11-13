@@ -24,6 +24,11 @@ func TestParseRemoteURL(t *testing.T) {
 			wantRepo:  "linux",
 		},
 		{
+			url:       "https://github.com/torvalds/linux.git/",
+			wantOwner: "torvalds",
+			wantRepo:  "linux",
+		},
+		{
 			url:       "https://github.com/charmbracelet/bubbletea",
 			wantOwner: "charmbracelet",
 			wantRepo:  "bubbletea",
@@ -32,6 +37,16 @@ func TestParseRemoteURL(t *testing.T) {
 			url:       "git@github.com:samet/git-push.git",
 			wantOwner: "samet",
 			wantRepo:  "git-push",
+		},
+		{
+			url:       "ssh://git@github.com/samet/git-push.git",
+			wantOwner: "samet",
+			wantRepo:  "git-push",
+		},
+		{
+			url:       "https://gitlab.com/user/non-github.git",
+			wantOwner: "",
+			wantRepo:  "",
 		},
 		{
 			url:       "",
@@ -52,15 +67,13 @@ func TestParseRemoteURL(t *testing.T) {
 func TestFilterMissingRepos(t *testing.T) {
 	tempDir := t.TempDir()
 
-	// Create local folders
 	_ = os.MkdirAll(filepath.Join(tempDir, "existing-repo-1"), 0755)
 	_ = os.MkdirAll(filepath.Join(tempDir, "Existing-Repo-2"), 0755)
-	// Create a file with same name as a repo (should still count as missing or handle safely)
 	_ = os.WriteFile(filepath.Join(tempDir, "file-not-folder"), []byte("hi"), 0644)
 
 	remoteRepos := []models.RemoteRepo{
 		{Name: "existing-repo-1", Owner: "user", CloneURL: "https://github.com/user/existing-repo-1.git"},
-		{Name: "existing-repo-2", Owner: "user", CloneURL: "https://github.com/user/existing-repo-2.git"}, // Case difference
+		{Name: "existing-repo-2", Owner: "user", CloneURL: "https://github.com/user/existing-repo-2.git"},
 		{Name: "missing-repo-1", Owner: "user", CloneURL: "https://github.com/user/missing-repo-1.git"},
 		{Name: "missing-repo-2", Owner: "user", CloneURL: "https://github.com/user/missing-repo-2.git"},
 		{Name: "file-not-folder", Owner: "user", CloneURL: "https://github.com/user/file-not-folder.git"},
@@ -83,6 +96,31 @@ func TestFilterMissingRepos(t *testing.T) {
 	}
 }
 
+func TestScanDirectory_RootIsGitRepo(t *testing.T) {
+	root := t.TempDir()
+	gitSvc := git.NewService("")
+	ctx := context.Background()
+
+	if err := gitSvc.InitRepo(ctx, root); err != nil {
+		t.Fatalf("InitRepo failed: %v", err)
+	}
+	// Non-git source subfolder inside the repo should NOT be treated as a separate project
+	_ = os.MkdirAll(filepath.Join(root, "pkg"), 0755)
+	_ = os.WriteFile(filepath.Join(root, "pkg", "main.go"), []byte("package main"), 0644)
+
+	sc := NewScanner(gitSvc, nil)
+	projects, err := sc.ScanDirectory(ctx, root, nil, "", false)
+	if err != nil {
+		t.Fatalf("ScanDirectory failed: %v", err)
+	}
+	if len(projects) != 1 {
+		t.Fatalf("expected exactly 1 project (root git repo), got %d: %+v", len(projects), projects)
+	}
+	if projects[0].Path != filepath.Clean(root) || !projects[0].IsGitRepo {
+		t.Errorf("unexpected project entry: %+v", projects[0])
+	}
+}
+
 func TestCloneMissingRepos(t *testing.T) {
 	tempRoot := t.TempDir()
 	sourceDir := filepath.Join(tempRoot, "source")
@@ -91,16 +129,21 @@ func TestCloneMissingRepos(t *testing.T) {
 	gitSvc := git.NewService("")
 	ctx := context.Background()
 
-	// Initialize source git repos
 	for i := 1; i <= 3; i++ {
 		repoDir := filepath.Join(sourceDir, fmt.Sprintf("source-repo-%d", i))
 		_ = os.MkdirAll(repoDir, 0755)
 		if err := gitSvc.InitRepo(ctx, repoDir); err != nil {
 			t.Fatalf("failed to init repo: %v", err)
 		}
+		_, _, _ = gitSvc.Exec(ctx, repoDir, []string{"config", "user.name", "Test User"}, nil)
+		_, _, _ = gitSvc.Exec(ctx, repoDir, []string{"config", "user.email", "test@example.com"}, nil)
 		_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte(fmt.Sprintf("repo %d", i)), 0644)
-		_ = gitSvc.Add(ctx, repoDir, "-A")
-		_ = gitSvc.Commit(ctx, repoDir, "initial commit")
+		if err := gitSvc.Add(ctx, repoDir, "-A"); err != nil {
+			t.Fatalf("Add failed: %v", err)
+		}
+		if err := gitSvc.Commit(ctx, repoDir, "initial commit"); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
 	}
 
 	sc := NewScanner(gitSvc, nil)

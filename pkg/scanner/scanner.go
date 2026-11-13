@@ -39,11 +39,13 @@ var ignoredDirs = map[string]bool{
 	".git":                      true,
 }
 
+var reGitHubRemoteFallback = regexp.MustCompile(`(?i)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$`)
+
 // Scanner scans local directories and coordinates Git and GitHub verification concurrently.
 type Scanner struct {
-	gitService    *git.Service
-	githubClient  *github.Client
-	scanLimit     int
+	gitService       *git.Service
+	githubClient     *github.Client
+	scanLimit        int
 	remoteCheckLimit int
 }
 
@@ -81,7 +83,7 @@ func (s *Scanner) ScanSingleProject(
 			TechStack:         models.StackGeneral,
 			Status:            models.StatusError,
 			GitHubMatchStatus: models.MatchUnknown,
-			Error:             "Directory not found or inaccessible",
+			Error:             "Dizin bulunamadı veya erişilemiyor",
 			UpdatedAt:         time.Now(),
 		}
 	}
@@ -115,7 +117,7 @@ func (s *Scanner) ScanSingleProject(
 		project.GitHubMatchStatus = models.MatchNotGit
 		project.SensitiveFilesFound = s.gitService.DetectSensitiveFiles(ctx, cleanPath, nil)
 
-		if currentUser != nil && token != "" && refreshRemote {
+		if currentUser != nil && token != "" && refreshRemote && s.githubClient != nil {
 			res := s.githubClient.CheckRepoExists(ctx, token, currentUser.Login, cleanRepoName)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
@@ -127,8 +129,10 @@ func (s *Scanner) ScanSingleProject(
 	}
 
 	// Git status v2 parsing
-	statusV2, err := s.gitService.GetStatusV2(ctx, cleanPath)
-	if err == nil && statusV2 != nil {
+	statusV2, statusErr := s.gitService.GetStatusV2(ctx, cleanPath)
+	if statusErr != nil {
+		project.Error = statusErr.Error()
+	} else if statusV2 != nil {
 		project.GitBranch = statusV2.Branch
 		project.AheadCount = statusV2.Ahead
 		project.BehindCount = statusV2.Behind
@@ -142,13 +146,13 @@ func (s *Scanner) ScanSingleProject(
 	project.RemoteURL = remoteURL
 	project.HasRemote = hasRemote
 
-	// Parse owner/repo from remote URL
+	// Parse owner/repo from GitHub remote URL
+	isGitHubRemote := false
 	if hasRemote {
 		owner, repo := parseRemoteURL(remoteURL)
-		if owner != "" {
+		if owner != "" && repo != "" {
+			isGitHubRemote = true
 			project.GitHubOwner = owner
-		}
-		if repo != "" {
 			project.GitHubRepo = repo
 		}
 	}
@@ -164,8 +168,8 @@ func (s *Scanner) ScanSingleProject(
 	// Oversized files check (>100MB)
 	project.OversizedFiles = s.gitService.CheckOversizedFiles(cleanPath, git.DefaultFileLimitBytes)
 
-	// Verify GitHub remote status if credentials are present or remote is configured
-	if refreshRemote && (token != "" || project.HasRemote) {
+	// Verify GitHub remote status if credentials are present or GitHub remote is configured
+	if refreshRemote && s.githubClient != nil && (token != "" || isGitHubRemote) {
 		owner := project.GitHubOwner
 		repo := project.GitHubRepo
 		if owner == "" && currentUser != nil {
@@ -175,7 +179,7 @@ func (s *Scanner) ScanSingleProject(
 			repo = cleanRepoName
 		}
 
-		if owner != "" && repo != "" {
+		if owner != "" && repo != "" && (!hasRemote || isGitHubRemote) {
 			res := s.githubClient.CheckRepoExists(ctx, token, owner, repo)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
@@ -184,10 +188,10 @@ func (s *Scanner) ScanSingleProject(
 			if !project.HasRemote {
 				project.GitHubMatchStatus = models.MatchNoRemote
 			} else if res.Exists != nil && *res.Exists {
-				if currentUser != nil && strings.EqualFold(owner, currentUser.Login) {
-					project.GitHubMatchStatus = models.MatchMatched
-				} else {
+				if currentUser != nil && !strings.EqualFold(owner, currentUser.Login) {
 					project.GitHubMatchStatus = models.MatchDifferentRemote
+				} else {
+					project.GitHubMatchStatus = models.MatchMatched
 				}
 			} else if res.Exists != nil && !*res.Exists {
 				project.GitHubMatchStatus = models.MatchNotOnGitHub
@@ -202,7 +206,9 @@ func (s *Scanner) ScanSingleProject(
 	}
 
 	// Determine final project status
-	if project.GitHubMatchStatus == models.MatchNotOnGitHub || (project.GitHubExists != nil && !*project.GitHubExists) {
+	if project.Error != "" {
+		project.Status = models.StatusError
+	} else if project.GitHubMatchStatus == models.MatchNotOnGitHub || (project.GitHubExists != nil && !*project.GitHubExists) {
 		project.Status = models.StatusNotOnGitHub
 	} else if project.ChangesCount > 0 {
 		project.Status = models.StatusHasChanges
@@ -229,16 +235,19 @@ func (s *Scanner) ScanDirectory(
 	token string,
 	refreshRemote bool,
 ) ([]*models.Project, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	cleanRoot := filepath.Clean(rootDir)
 	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("dizin okunamadı (%s): %w", cleanRoot, err)
 	}
 
 	var targets []string
-
-	// If root itself is a git repo, include it
-	if s.gitService.IsGitRepo(cleanRoot) {
+	rootIsGit := s.gitService.IsGitRepo(cleanRoot)
+	if rootIsGit {
 		targets = append(targets, cleanRoot)
 	}
 
@@ -253,19 +262,21 @@ func (s *Scanner) ScanDirectory(
 
 		full := filepath.Join(cleanRoot, name)
 		fi, err := os.Stat(full)
-		if err != nil {
+		if err != nil || !fi.IsDir() {
 			continue
 		}
-		if fi.IsDir() {
-			targets = append(targets, full)
+
+		// If root itself is already a git repo, only include nested sub-repositories.
+		if rootIsGit && !s.gitService.IsGitRepo(full) {
+			continue
 		}
+		targets = append(targets, full)
 	}
 
 	if len(targets) == 0 {
 		return nil, nil
 	}
 
-	// Concurrency worker pool using buffered channel semaphore and WaitGroup
 	sem := make(chan struct{}, s.scanLimit)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -275,8 +286,12 @@ func (s *Scanner) ScanDirectory(
 		wg.Add(1)
 		go func(path string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 
 			p := s.ScanSingleProject(ctx, path, currentUser, token, refreshRemote)
 			if p != nil {
@@ -289,24 +304,27 @@ func (s *Scanner) ScanDirectory(
 
 	wg.Wait()
 
-	// Sort prioritized: urgency first (sensitive files > not git > no remote > behind/diverged > changes/ahead > clean), then by name
+	// Sort prioritized: urgency first, then alphabetically by name.
 	priority := func(p *models.Project) int {
 		if len(p.SensitiveFilesFound) > 0 {
 			return 0
 		}
-		if !p.IsGitRepo {
+		if p.Status == models.StatusError {
 			return 1
 		}
-		if !p.HasRemote || p.GitHubMatchStatus == models.MatchNotOnGitHub {
+		if !p.IsGitRepo {
 			return 2
 		}
-		if p.Status == models.StatusDiverged || p.Status == models.StatusBehind {
+		if !p.HasRemote || p.GitHubMatchStatus == models.MatchNotOnGitHub {
 			return 3
 		}
-		if p.ChangesCount > 0 || p.AheadCount > 0 {
+		if p.Status == models.StatusDiverged || p.Status == models.StatusBehind {
 			return 4
 		}
-		return 5
+		if p.ChangesCount > 0 || p.AheadCount > 0 {
+			return 5
+		}
+		return 6
 	}
 
 	sort.Slice(projects, func(i, j int) bool {
@@ -321,37 +339,36 @@ func (s *Scanner) ScanDirectory(
 	return projects, nil
 }
 
-// parseRemoteURL parses git remote url (SSH or HTTPS) into owner and repo.
+// parseRemoteURL parses a GitHub remote URL (SSH or HTTPS) into owner and repo.
 func parseRemoteURL(remoteURL string) (string, string) {
 	raw := strings.TrimSpace(remoteURL)
-	if raw == "" {
+	if raw == "" || !strings.Contains(strings.ToLower(raw), "github.com") {
 		return "", ""
 	}
 
 	// SSH format: git@github.com:owner/repo.git
 	if strings.HasPrefix(raw, "git@") {
-		parts := strings.Split(raw, ":")
+		parts := strings.SplitN(raw, ":", 2)
 		if len(parts) == 2 {
-			pathPart := strings.TrimSuffix(parts[1], ".git")
+			pathPart := strings.TrimSuffix(strings.Trim(parts[1], "/"), ".git")
 			sub := strings.Split(pathPart, "/")
-			if len(sub) == 2 {
+			if len(sub) == 2 && sub[0] != "" && sub[1] != "" {
 				return sub[0], sub[1]
 			}
 		}
 	}
 
-	// HTTPS format: https://github.com/owner/repo.git
-	if u, err := url.Parse(raw); err == nil {
-		pathPart := strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/")
+	// HTTPS / SSH-scheme format: https://github.com/owner/repo.git or ssh://git@github.com/owner/repo.git
+	if u, err := url.Parse(raw); err == nil && strings.Contains(strings.ToLower(u.Host), "github.com") {
+		pathPart := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
 		parts := strings.Split(pathPart, "/")
-		if len(parts) >= 2 {
+		if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
 			return parts[len(parts)-2], parts[len(parts)-1]
 		}
 	}
 
 	// Fallback regex
-	re := regexp.MustCompile(`github\.com[:/]([^/]+)/([^/]+?)(\.git)?$`)
-	m := re.FindStringSubmatch(raw)
+	m := reGitHubRemoteFallback.FindStringSubmatch(raw)
 	if len(m) >= 3 {
 		return m[1], m[2]
 	}
@@ -365,7 +382,6 @@ func (s *Scanner) FilterMissingRepos(rootDir string, remoteRepos []models.Remote
 	cleanRoot := filepath.Clean(rootDir)
 	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
-		// If rootDir doesn't exist yet, all remoteRepos are missing
 		return remoteRepos
 	}
 
@@ -382,7 +398,6 @@ func (s *Scanner) FilterMissingRepos(rootDir string, remoteRepos []models.Remote
 		if name == "" {
 			continue
 		}
-		// Compare remote repo name against local subfolders (case-insensitive for OS safety)
 		if !localDirs[strings.ToLower(name)] {
 			targetPath := filepath.Join(cleanRoot, name)
 			if fi, err := os.Stat(targetPath); os.IsNotExist(err) || (err == nil && !fi.IsDir()) {
@@ -397,12 +412,12 @@ func (s *Scanner) FilterMissingRepos(rootDir string, remoteRepos []models.Remote
 // and identifies those missing from rootDir.
 func (s *Scanner) FindMissingRepos(ctx context.Context, rootDir string, token string) ([]models.RemoteRepo, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("GitHub token is required to fetch remote repositories")
+		return nil, fmt.Errorf("uzak depoları getirmek için GitHub token gereklidir")
 	}
 
 	remoteRepos, err := s.githubClient.ListUserRepos(ctx, token)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch GitHub repositories: %w", err)
+		return nil, fmt.Errorf("GitHub depoları alınamadı: %w", err)
 	}
 
 	return s.FilterMissingRepos(rootDir, remoteRepos), nil
@@ -419,7 +434,7 @@ type CloneResult struct {
 	Error    error
 }
 
-// CloneMissingRepos clones missing repositories into rootDir concurrently with a worker limit (e.g. 3-5 workers).
+// CloneMissingRepos clones missing repositories into rootDir concurrently with a worker limit.
 func (s *Scanner) CloneMissingRepos(
 	ctx context.Context,
 	rootDir string,
@@ -429,12 +444,26 @@ func (s *Scanner) CloneMissingRepos(
 	concurrency int,
 	onProgress CloneProgressCallback,
 ) []CloneResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if concurrency <= 0 {
 		concurrency = 3
 	}
 
 	cleanRoot := filepath.Clean(rootDir)
-	_ = os.MkdirAll(cleanRoot, 0755)
+	if err := os.MkdirAll(cleanRoot, 0755); err != nil {
+		results := make([]CloneResult, len(missingRepos))
+		for i, r := range missingRepos {
+			results[i] = CloneResult{
+				RepoName: r.Name,
+				Path:     cleanRoot,
+				Success:  false,
+				Error:    fmt.Errorf("hedef dizin oluşturulamadı: %w", err),
+			}
+		}
+		return results
+	}
 
 	results := make([]CloneResult, len(missingRepos))
 	if len(missingRepos) == 0 {
@@ -448,39 +477,50 @@ func (s *Scanner) CloneMissingRepos(
 		wg.Add(1)
 		go func(idx int, r models.RemoteRepo) {
 			defer wg.Done()
+
+			safeName := strings.TrimSpace(r.Name)
+			if safeName == "" || safeName == "." || safeName == ".." || strings.ContainsAny(safeName, `/\`) {
+				err := fmt.Errorf("geçersiz depo adı: %q", r.Name)
+				results[idx] = CloneResult{RepoName: r.Name, Success: false, Error: err}
+				if onProgress != nil {
+					onProgress(r.Name, "error", fmt.Sprintf("Geçersiz depo adı [%s]: %v", r.Name, err), 0, err)
+				}
+				return
+			}
+
+			targetDir := filepath.Join(cleanRoot, safeName)
+
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
 				results[idx] = CloneResult{
 					RepoName: r.Name,
-					Path:     filepath.Join(cleanRoot, r.Name),
+					Path:     targetDir,
 					Success:  false,
 					Error:    ctx.Err(),
 				}
 				if onProgress != nil {
-					onProgress(r.Name, "error", fmt.Sprintf("Cancelled clone [%s]: %v", r.Name, ctx.Err()), 0, ctx.Err())
+					onProgress(r.Name, "error", fmt.Sprintf("Klonlama iptal edildi [%s]: %v", r.Name, ctx.Err()), 0, ctx.Err())
 				}
 				return
 			}
 
-			targetDir := filepath.Join(cleanRoot, r.Name)
 			if onProgress != nil {
-				onProgress(r.Name, "started", fmt.Sprintf("Cloning [%s]...", r.Name), 0, nil)
+				onProgress(r.Name, "started", fmt.Sprintf("Klonlanıyor [%s]...", r.Name), 0, nil)
 			}
 
 			cloneURL := r.CloneURL
 			if cloneURL == "" {
-				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", r.Owner, r.Name)
+				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", r.Owner, safeName)
 			}
 
-			// Individual repo clone timeout (5 minutes per repo)
 			cloneCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
 
 			err := s.gitService.Clone(cloneCtx, cloneURL, targetDir, token, username, func(msg string, pct int) {
 				if onProgress != nil {
-					onProgress(r.Name, "progress", fmt.Sprintf("Cloning [%s]: %s", r.Name, msg), pct, nil)
+					onProgress(r.Name, "progress", fmt.Sprintf("Klonlanıyor [%s]: %s", r.Name, msg), pct, nil)
 				}
 			})
 
@@ -492,7 +532,7 @@ func (s *Scanner) CloneMissingRepos(
 					Error:    err,
 				}
 				if onProgress != nil {
-					onProgress(r.Name, "error", fmt.Sprintf("Failed to clone [%s]: %v", r.Name, err), 0, err)
+					onProgress(r.Name, "error", fmt.Sprintf("Klonlama başarısız [%s]: %v", r.Name, err), 0, err)
 				}
 			} else {
 				results[idx] = CloneResult{
@@ -501,7 +541,7 @@ func (s *Scanner) CloneMissingRepos(
 					Success:  true,
 				}
 				if onProgress != nil {
-					onProgress(r.Name, "success", fmt.Sprintf("Successfully cloned [%s]", r.Name), 100, nil)
+					onProgress(r.Name, "success", fmt.Sprintf("Başarıyla klonlandı [%s]", r.Name), 100, nil)
 				}
 			}
 		}(i, repo)

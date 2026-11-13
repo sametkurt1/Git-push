@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/samet/github-push-manager/pkg/config"
@@ -12,10 +13,14 @@ import (
 	"github.com/samet/github-push-manager/pkg/models"
 )
 
-func setupTestModel() Model {
+func setupTestModel(t *testing.T) Model {
+	t.Helper()
 	gitSvc := git.NewService("")
 	ghClient := github.NewClient()
-	cfgMgr, _ := config.NewManager()
+	cfgMgr, err := config.NewManagerWithDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManagerWithDir failed: %v", err)
+	}
 	m := NewModel(gitSvc, ghClient, cfgMgr, ".")
 	m.width = 100
 	m.height = 30
@@ -24,7 +29,7 @@ func setupTestModel() Model {
 }
 
 func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
-	m := setupTestModel()
+	m := setupTestModel(t)
 
 	remoteRepos := []models.RemoteRepo{
 		{Name: "repo-alpha", CloneURL: "https://github.com/user/repo-alpha.git", Private: false},
@@ -32,7 +37,6 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 		{Name: "repo-gamma", CloneURL: "https://github.com/user/repo-gamma.git", Private: false},
 	}
 
-	// 1. Simulate receiving missing repos from GitHub
 	newM, _ := m.Update(missingReposFoundMsg{repos: remoteRepos})
 	m = newM.(Model)
 
@@ -49,7 +53,6 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 		t.Fatalf("expected cursor at 0, got %d", m.missingCursorIndex)
 	}
 
-	// 2. Press Space to select repo-alpha
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	m = newM.(Model)
 	if !m.selectedMissing[0] {
@@ -59,14 +62,12 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 		t.Fatalf("expected 1 selected, got %d", m.countSelectedMissing())
 	}
 
-	// 3. Move Down to repo-beta
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = newM.(Model)
 	if m.missingCursorIndex != 1 {
 		t.Fatalf("expected cursor at 1, got %d", m.missingCursorIndex)
 	}
 
-	// 4. Move Down to repo-gamma and press Space
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = newM.(Model)
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
@@ -82,7 +83,6 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 		t.Fatalf("expected 2 selected, got %d", m.countSelectedMissing())
 	}
 
-	// 5. Test View() renders selector with checkboxes
 	view := m.View()
 	if !strings.Contains(view, "SELECT REPOSITORIES TO CLONE") {
 		t.Fatalf("expected view to contain selection header, got: %s", view)
@@ -91,7 +91,6 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 		t.Fatalf("expected view to contain repo names, got: %s", view)
 	}
 
-	// 6. Press Enter to confirm and clone selected repos
 	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = newM.(Model)
 
@@ -107,7 +106,7 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 }
 
 func TestCloneMissingFlow_SelectAllToggle(t *testing.T) {
-	m := setupTestModel()
+	m := setupTestModel(t)
 
 	remoteRepos := []models.RemoteRepo{
 		{Name: "repo-1", CloneURL: "https://github.com/user/repo-1.git"},
@@ -117,21 +116,18 @@ func TestCloneMissingFlow_SelectAllToggle(t *testing.T) {
 	newM, _ := m.Update(missingReposFoundMsg{repos: remoteRepos})
 	m = newM.(Model)
 
-	// Press 'a' to select all
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = newM.(Model)
 	if m.countSelectedMissing() != 2 {
 		t.Fatalf("expected 2 selected after pressing 'a', got %d", m.countSelectedMissing())
 	}
 
-	// Press 'a' again to deselect all
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = newM.(Model)
 	if m.countSelectedMissing() != 0 {
 		t.Fatalf("expected 0 selected after pressing 'a' again, got %d", m.countSelectedMissing())
 	}
 
-	// Enter with 0 selected should warn and NOT start clone
 	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = newM.(Model)
 	if m.mode != modeSelectMissingRepos {
@@ -146,7 +142,7 @@ func TestCloneMissingFlow_SelectAllToggle(t *testing.T) {
 }
 
 func TestCloneMissingFlow_Cancel(t *testing.T) {
-	m := setupTestModel()
+	m := setupTestModel(t)
 
 	remoteRepos := []models.RemoteRepo{
 		{Name: "repo-1", CloneURL: "https://github.com/user/repo-1.git"},
@@ -155,7 +151,6 @@ func TestCloneMissingFlow_Cancel(t *testing.T) {
 	newM, _ := m.Update(missingReposFoundMsg{repos: remoteRepos})
 	m = newM.(Model)
 
-	// Press Esc to cancel
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = newM.(Model)
 
@@ -171,9 +166,8 @@ func TestCloneMissingFlow_Cancel(t *testing.T) {
 }
 
 func TestCloneMissingFlow_EmptyAndError(t *testing.T) {
-	m := setupTestModel()
+	m := setupTestModel(t)
 
-	// Empty list
 	newM, _ := m.Update(missingReposFoundMsg{repos: nil})
 	m = newM.(Model)
 	if m.mode != modeNormal {
@@ -183,7 +177,6 @@ func TestCloneMissingFlow_EmptyAndError(t *testing.T) {
 		t.Fatalf("expected statusText for no missing repos, got: %s", m.statusText)
 	}
 
-	// Error
 	newM, _ = m.Update(missingReposFoundMsg{err: errors.New("API rate limit exceeded")})
 	m = newM.(Model)
 	if m.mode != modeNormal {
@@ -191,5 +184,53 @@ func TestCloneMissingFlow_EmptyAndError(t *testing.T) {
 	}
 	if !strings.Contains(m.statusText, "API rate limit exceeded") {
 		t.Fatalf("expected statusText to show error, got: %s", m.statusText)
+	}
+}
+
+func TestTruncateUnicode(t *testing.T) {
+	got := truncate("Özel-Çalışma-Projesi-Şehir", 10)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate produced invalid UTF-8: %q", got)
+	}
+	if len([]rune(got)) != 10 {
+		t.Fatalf("expected 10 runes, got %d (%q)", len([]rune(got)), got)
+	}
+}
+
+func TestView_NilSelectedProjectInCommitMode(t *testing.T) {
+	m := setupTestModel(t)
+	m.mode = modeInputCommit
+	m.projects = nil
+
+	view := m.View()
+	if !strings.Contains(view, "Commit & Push") {
+		t.Fatalf("expected commit modal view without panicking, got %s", view)
+	}
+}
+
+func TestScanResultDoesNotClobberActiveModal(t *testing.T) {
+	m := setupTestModel(t)
+	m.mode = modeInputCommit
+
+	newM, _ := m.Update(scanResultMsg{projects: []*models.Project{{Name: "p1"}}})
+	m = newM.(Model)
+	if m.mode != modeInputCommit {
+		t.Fatalf("expected modeInputCommit to be preserved, got %v", m.mode)
+	}
+}
+
+func TestInputDirValidation(t *testing.T) {
+	m := setupTestModel(t)
+	origDir := m.currentDir
+	m.mode = modeInputDir
+	m.textInput.SetValue(origDir + "/nonexistent-xyz-path")
+
+	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = newM.(Model)
+	if cmd != nil {
+		t.Fatalf("expected nil cmd for invalid directory")
+	}
+	if m.currentDir != origDir {
+		t.Fatalf("expected currentDir to remain %q, got %q", origDir, m.currentDir)
 	}
 }

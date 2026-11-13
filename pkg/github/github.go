@@ -16,21 +16,26 @@ import (
 )
 
 const (
-	APIBaseURL     = "https://api.github.com"
-	APIVersion     = "2022-11-28"
-	DefaultTimeout = 20 * time.Second
+	APIBaseURL         = "https://api.github.com"
+	APIVersion         = "2022-11-28"
+	DefaultTimeout     = 30 * time.Second
+	PaginationTimeout  = 60 * time.Second
+	repoCacheHitTTL    = 30 * time.Second
+	repoCacheMissTTL   = 10 * time.Second
+	maxPaginationPages = 100
 )
 
 // Client handles GitHub REST API interactions.
 type Client struct {
 	httpClient *http.Client
+	baseMu     sync.RWMutex
 	baseURL    string
 	cacheMu    sync.RWMutex
 	repoCache  map[string]repoCacheEntry
 }
 
 type repoCacheEntry struct {
-	exists    *bool
+	exists    bool
 	htmlURL   string
 	cloneURL  string
 	isPrivate bool
@@ -55,15 +60,33 @@ func (c *Client) ClearCache() {
 }
 
 // SetBaseURL overrides the GitHub API base URL (useful for testing).
-func (c *Client) SetBaseURL(url string) {
-	c.baseURL = strings.TrimRight(url, "/")
+func (c *Client) SetBaseURL(rawURL string) {
+	c.baseMu.Lock()
+	defer c.baseMu.Unlock()
+	c.baseURL = strings.TrimRight(rawURL, "/")
+}
+
+func (c *Client) getBaseURL() string {
+	c.baseMu.RLock()
+	defer c.baseMu.RUnlock()
+	return c.baseURL
+}
+
+func ensureTimeout(ctx context.Context, fallback time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, fallback)
 }
 
 func (c *Client) buildRequest(ctx context.Context, method, endpoint, token string, body io.Reader) (*http.Request, error) {
-	reqURL := fmt.Sprintf("%s%s", c.baseURL, endpoint)
+	reqURL := fmt.Sprintf("%s%s", c.getBaseURL(), endpoint)
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("GitHub API isteği oluşturulamadı: %w", err)
 	}
 
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -85,31 +108,35 @@ func (c *Client) buildRequest(ctx context.Context, method, endpoint, token strin
 // VerifyToken validates the Personal Access Token against /user.
 func (c *Client) VerifyToken(ctx context.Context, token string) (*models.GitHubUser, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("GitHub token cannot be empty")
+		return nil, fmt.Errorf("GitHub token boş olamaz")
 	}
 
-	req, err := c.buildRequest(ctx, http.MethodGet, "/user", token, nil)
+	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
+	req, err := c.buildRequest(reqCtx, http.MethodGet, "/user", token, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to reach GitHub API: %w", err)
+		return nil, fmt.Errorf("GitHub API'ye ulaşılamadı: %w", err)
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		if res.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("invalid or expired GitHub token")
-		}
-		if res.StatusCode == http.StatusForbidden {
-			if res.Header.Get("x-ratelimit-remaining") == "0" {
-				return nil, fmt.Errorf("GitHub API rate limit exceeded")
+		switch res.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("geçersiz veya süresi dolmuş GitHub token (401)")
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			if res.Header.Get("x-ratelimit-remaining") == "0" || res.StatusCode == http.StatusTooManyRequests {
+				return nil, fmt.Errorf("GitHub API hız sınırına (rate limit) ulaşıldı; lütfen daha sonra tekrar deneyin")
 			}
-			return nil, fmt.Errorf("access forbidden (403); check token permissions")
+			return nil, fmt.Errorf("erişim reddedildi (403); token izinlerini kontrol edin")
+		default:
+			return nil, fmt.Errorf("GitHub API beklenmeyen yanıt döndürdü (HTTP %d)", res.StatusCode)
 		}
-		return nil, fmt.Errorf("GitHub API returned status %d", res.StatusCode)
 	}
 
 	var data struct {
@@ -123,7 +150,7 @@ func (c *Client) VerifyToken(ctx context.Context, token string) (*models.GitHubU
 	}
 
 	if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
-		return nil, fmt.Errorf("failed to decode user response: %w", err)
+		return nil, fmt.Errorf("GitHub kullanıcı yanıtı ayrıştırılamadı: %w", err)
 	}
 
 	displayName := data.Name
@@ -167,8 +194,9 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 	cached, ok := c.repoCache[cacheKey]
 	c.cacheMu.RUnlock()
 	if ok && time.Now().Before(cached.expiresAt) {
+		existsCopy := cached.exists
 		return &RepoCheckResult{
-			Exists:    cached.exists,
+			Exists:    &existsCopy,
 			HTMLURL:   cached.htmlURL,
 			CloneURL:  cached.cloneURL,
 			IsPrivate: cached.isPrivate,
@@ -176,15 +204,18 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 		}
 	}
 
+	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
 	endpoint := fmt.Sprintf("/repos/%s/%s", url.PathEscape(cleanOwner), url.PathEscape(cleanRepo))
-	req, err := c.buildRequest(ctx, http.MethodGet, endpoint, token, nil)
+	req, err := c.buildRequest(reqCtx, http.MethodGet, endpoint, token, nil)
 	if err != nil {
 		return &RepoCheckResult{Exists: nil, Error: err.Error()}
 	}
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return &RepoCheckResult{Exists: nil, Error: fmt.Sprintf("network error: %v", err)}
+		return &RepoCheckResult{Exists: nil, Error: fmt.Sprintf("ağ hatası: %v", err)}
 	}
 	defer res.Body.Close()
 
@@ -195,52 +226,63 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 			Private  bool   `json:"private"`
 			Size     int    `json:"size"`
 		}
-		if err := json.NewDecoder(res.Body).Decode(&payload); err == nil {
-			t := true
-			result := &RepoCheckResult{
-				Exists:    &t,
-				HTMLURL:   payload.HTMLURL,
-				CloneURL:  payload.CloneURL,
-				IsPrivate: payload.Private,
-				IsEmpty:   payload.Size == 0,
+		if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+			return &RepoCheckResult{
+				Exists: nil,
+				Error:  fmt.Sprintf("GitHub depo yanıtı ayrıştırılamadı: %v", err),
 			}
-			c.cacheMu.Lock()
-			c.repoCache[cacheKey] = repoCacheEntry{
-				exists:    &t,
-				htmlURL:   payload.HTMLURL,
-				cloneURL:  payload.CloneURL,
-				isPrivate: payload.Private,
-				isEmpty:   payload.Size == 0,
-				expiresAt: time.Now().Add(30 * time.Second),
-			}
-			c.cacheMu.Unlock()
-			return result
 		}
+
+		t := true
+		result := &RepoCheckResult{
+			Exists:    &t,
+			HTMLURL:   payload.HTMLURL,
+			CloneURL:  payload.CloneURL,
+			IsPrivate: payload.Private,
+			IsEmpty:   payload.Size == 0,
+		}
+		c.cacheMu.Lock()
+		c.repoCache[cacheKey] = repoCacheEntry{
+			exists:    true,
+			htmlURL:   payload.HTMLURL,
+			cloneURL:  payload.CloneURL,
+			isPrivate: payload.Private,
+			isEmpty:   payload.Size == 0,
+			expiresAt: time.Now().Add(repoCacheHitTTL),
+		}
+		c.cacheMu.Unlock()
+		return result
 	}
 
 	if res.StatusCode == http.StatusNotFound {
 		f := false
 		c.cacheMu.Lock()
 		c.repoCache[cacheKey] = repoCacheEntry{
-			exists:    &f,
-			expiresAt: time.Now().Add(10 * time.Second),
+			exists:    false,
+			expiresAt: time.Now().Add(repoCacheMissTTL),
 		}
 		c.cacheMu.Unlock()
 		return &RepoCheckResult{Exists: &f}
 	}
 
-	// Rate limit or forbidden
-	if res.StatusCode == http.StatusForbidden || res.StatusCode == 429 {
+	if res.StatusCode == http.StatusUnauthorized {
+		return &RepoCheckResult{
+			Exists: nil,
+			Error:  "GitHub token geçersiz veya süresi dolmuş (401)",
+		}
+	}
+
+	if res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusTooManyRequests {
 		rem := res.Header.Get("x-ratelimit-remaining")
 		return &RepoCheckResult{
 			Exists: nil,
-			Error:  fmt.Sprintf("GitHub API rate limited (remaining: %s) - status unverified", rem),
+			Error:  fmt.Sprintf("GitHub API hız sınırı / yetki kısıtı (kalan: %s) - durum doğrulanamadı", rem),
 		}
 	}
 
 	return &RepoCheckResult{
 		Exists: nil,
-		Error:  fmt.Sprintf("GitHub returned HTTP status %d", res.StatusCode),
+		Error:  fmt.Sprintf("GitHub API HTTP %d yanıtı döndürdü", res.StatusCode),
 	}
 }
 
@@ -255,22 +297,25 @@ type CreateRepoRequest struct {
 // CreateRepository creates a new repository on the authenticated user's account.
 func (c *Client) CreateRepository(ctx context.Context, token string, req CreateRepoRequest) (*models.RemoteRepo, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("GitHub token is required to create a repository")
+		return nil, fmt.Errorf("GitHub deposu oluşturmak için token gereklidir")
 	}
 
 	bodyBytes, err := json.Marshal(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("depo oluşturma isteği hazırlanamadı: %w", err)
 	}
 
-	httpReq, err := c.buildRequest(ctx, http.MethodPost, "/user/repos", token, bytes.NewReader(bodyBytes))
+	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
+	httpReq, err := c.buildRequest(reqCtx, http.MethodPost, "/user/repos", token, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 
 	res, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to contact GitHub API: %w", err)
+		return nil, fmt.Errorf("GitHub API'ye bağlanılamadı: %w", err)
 	}
 	defer res.Body.Close()
 
@@ -283,19 +328,28 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 		}
 		_ = json.NewDecoder(res.Body).Decode(&errData)
 		detail := errData.Message
-		if len(errData.Errors) > 0 {
+		if len(errData.Errors) > 0 && errData.Errors[0].Message != "" {
 			detail = errData.Errors[0].Message
 		}
-		if res.StatusCode == 422 {
-			return nil, fmt.Errorf("repository already exists or invalid name: %s", detail)
+		switch res.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("GitHub token geçersiz veya süresi dolmuş (401)")
+		case http.StatusForbidden:
+			return nil, fmt.Errorf("depo oluşturma yetkisi reddedildi (403); token 'repo' iznine sahip olmayabilir (%s)", detail)
+		case http.StatusUnprocessableEntity:
+			return nil, fmt.Errorf("depo zaten mevcut veya geçersiz ad (%s)", detail)
+		default:
+			return nil, fmt.Errorf("depo oluşturulamadı (HTTP %d): %s", res.StatusCode, detail)
 		}
-		return nil, fmt.Errorf("create repository failed (%d): %s", res.StatusCode, detail)
 	}
 
 	var data struct {
-		ID            int64  `json:"id"`
-		Name          string `json:"name"`
-		FullName      string `json:"full_name"`
+		ID       int64  `json:"id"`
+		Name     string `json:"name"`
+		FullName string `json:"full_name"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
 		HTMLURL       string `json:"html_url"`
 		CloneURL      string `json:"clone_url"`
 		SSHURL        string `json:"ssh_url"`
@@ -304,13 +358,19 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 	}
 
 	if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("GitHub depo oluşturma yanıtı ayrıştırılamadı: %w", err)
+	}
+
+	ownerLogin := data.Owner.Login
+	if ownerLogin == "" && strings.Contains(data.FullName, "/") {
+		ownerLogin = strings.SplitN(data.FullName, "/", 2)[0]
 	}
 
 	return &models.RemoteRepo{
 		ID:            data.ID,
 		Name:          data.Name,
 		FullName:      data.FullName,
+		Owner:         ownerLogin,
 		HTMLURL:       data.HTMLURL,
 		CloneURL:      data.CloneURL,
 		SSHURL:        data.SSHURL,
@@ -323,90 +383,28 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 // handling GitHub API pagination properly so no repositories are missed if the count exceeds 100.
 func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.RemoteRepo, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("token required")
+		return nil, fmt.Errorf("GitHub token gereklidir")
 	}
+
+	reqCtx, cancel := ensureTimeout(ctx, PaginationTimeout)
+	defer cancel()
 
 	var allRepos []models.RemoteRepo
 	page := 1
 	perPage := 100
 
 	for {
-		endpoint := fmt.Sprintf("/user/repos?per_page=%d&page=%d&affiliation=owner&sort=updated", perPage, page)
-		req, err := c.buildRequest(ctx, http.MethodGet, endpoint, token, nil)
+		pageRepos, hasNext, err := c.fetchUserReposPage(reqCtx, token, page, perPage)
 		if err != nil {
 			return nil, err
 		}
-
-		res, err := c.httpClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-
-		if res.StatusCode != http.StatusOK {
-			res.Body.Close()
-			return nil, fmt.Errorf("failed to list repos (status %d)", res.StatusCode)
-		}
-
-		var rawList []struct {
-			ID       int64  `json:"id"`
-			Name     string `json:"name"`
-			FullName string `json:"full_name"`
-			Owner    struct {
-				Login string `json:"login"`
-			} `json:"owner"`
-			HTMLURL       string `json:"html_url"`
-			CloneURL      string `json:"clone_url"`
-			SSHURL        string `json:"ssh_url"`
-			Private       bool   `json:"private"`
-			Fork          bool   `json:"fork"`
-			DefaultBranch string `json:"default_branch"`
-			Size          int    `json:"size"`
-		}
-
-		decodeErr := json.NewDecoder(res.Body).Decode(&rawList)
-		linkHeader := res.Header.Get("Link")
-		res.Body.Close()
-
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-
-		if len(rawList) == 0 {
+		if len(pageRepos) == 0 {
 			break
 		}
 
-		for _, r := range rawList {
-			ownerLogin := r.Owner.Login
-			if ownerLogin == "" && strings.Contains(r.FullName, "/") {
-				parts := strings.Split(r.FullName, "/")
-				ownerLogin = parts[0]
-			}
-			allRepos = append(allRepos, models.RemoteRepo{
-				ID:            r.ID,
-				Name:          r.Name,
-				FullName:      r.FullName,
-				Owner:         ownerLogin,
-				HTMLURL:       r.HTMLURL,
-				CloneURL:      r.CloneURL,
-				SSHURL:        r.SSHURL,
-				Private:       r.Private,
-				Fork:          r.Fork,
-				DefaultBranch: r.DefaultBranch,
-				Size:          r.Size,
-			})
-		}
+		allRepos = append(allRepos, pageRepos...)
 
-		// Termination check:
-		// 1. If returned fewer items than perPage, reached the last page.
-		// 2. If Link header present and doesn't contain rel="next", reached the end.
-		// 3. Safety cap at page 100 (10,000 repos).
-		if len(rawList) < perPage {
-			break
-		}
-		if linkHeader != "" && !strings.Contains(linkHeader, `rel="next"`) {
-			break
-		}
-		if page >= 100 {
+		if !hasNext || page >= maxPaginationPages {
 			break
 		}
 		page++
@@ -415,78 +413,72 @@ func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.Remo
 	return allRepos, nil
 }
 
-// CreateRelease creates a release in the specified repository.
-func (c *Client) CreateRelease(ctx context.Context, token string, opts models.CreateReleaseOptions) (*models.Release, error) {
-	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("token required")
-	}
-
-	owner := strings.TrimSpace(opts.Owner)
-	repo := strings.TrimSpace(opts.Repo)
-	if owner == "" || repo == "" {
-		return nil, fmt.Errorf("owner and repo are required")
-	}
-
-	bodyMap := map[string]interface{}{
-		"tag_name":               opts.TagName,
-		"target_commitish":       opts.TargetCommitish,
-		"name":                   opts.Name,
-		"body":                   opts.Body,
-		"draft":                  opts.Draft,
-		"prerelease":             opts.Prerelease,
-		"generate_release_notes": opts.GenerateReleaseNotes,
-	}
-
-	b, err := json.Marshal(bodyMap)
-	if err != nil {
-		return nil, err
-	}
-
-	endpoint := fmt.Sprintf("/repos/%s/%s/releases", url.PathEscape(owner), url.PathEscape(repo))
-	req, err := c.buildRequest(ctx, http.MethodPost, endpoint, token, bytes.NewReader(b))
-	if err != nil {
-		return nil, err
-	}
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("create release failed with status %d", res.StatusCode)
-	}
-
-	var rel models.Release
-	if err := json.NewDecoder(res.Body).Decode(&rel); err != nil {
-		return nil, err
-	}
-	return &rel, nil
-}
-
-// ListReleases gets recent releases for a repository.
-func (c *Client) ListReleases(ctx context.Context, token, owner, repo string) ([]models.Release, error) {
-	endpoint := fmt.Sprintf("/repos/%s/%s/releases?per_page=20", url.PathEscape(owner), url.PathEscape(repo))
+func (c *Client) fetchUserReposPage(ctx context.Context, token string, page, perPage int) ([]models.RemoteRepo, bool, error) {
+	endpoint := fmt.Sprintf("/user/repos?per_page=%d&page=%d&affiliation=owner&sort=updated", perPage, page)
 	req, err := c.buildRequest(ctx, http.MethodGet, endpoint, token, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, fmt.Errorf("GitHub depoları alınamadı: %w", err)
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch releases (status %d)", res.StatusCode)
+		switch res.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, false, fmt.Errorf("GitHub token geçersiz veya süresi dolmuş (401)")
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			return nil, false, fmt.Errorf("GitHub API hız sınırı veya yetki hatası (HTTP %d)", res.StatusCode)
+		default:
+			return nil, false, fmt.Errorf("depolar listelenemedi (HTTP %d)", res.StatusCode)
+		}
 	}
 
-	var releases []models.Release
-	if err := json.NewDecoder(res.Body).Decode(&releases); err != nil {
-		return nil, err
+	var rawList []struct {
+		ID       int64  `json:"id"`
+		Name     string `json:"name"`
+		FullName string `json:"full_name"`
+		Owner    struct {
+			Login string `json:"login"`
+		} `json:"owner"`
+		HTMLURL       string `json:"html_url"`
+		CloneURL      string `json:"clone_url"`
+		SSHURL        string `json:"ssh_url"`
+		Private       bool   `json:"private"`
+		Fork          bool   `json:"fork"`
+		DefaultBranch string `json:"default_branch"`
+		Size          int    `json:"size"`
 	}
 
-	return releases, nil
+	if err := json.NewDecoder(res.Body).Decode(&rawList); err != nil {
+		return nil, false, fmt.Errorf("GitHub depo listesi ayrıştırılamadı: %w", err)
+	}
+
+	repos := make([]models.RemoteRepo, 0, len(rawList))
+	for _, r := range rawList {
+		ownerLogin := r.Owner.Login
+		if ownerLogin == "" && strings.Contains(r.FullName, "/") {
+			ownerLogin = strings.SplitN(r.FullName, "/", 2)[0]
+		}
+		repos = append(repos, models.RemoteRepo{
+			ID:            r.ID,
+			Name:          r.Name,
+			FullName:      r.FullName,
+			Owner:         ownerLogin,
+			HTMLURL:       r.HTMLURL,
+			CloneURL:      r.CloneURL,
+			SSHURL:        r.SSHURL,
+			Private:       r.Private,
+			Fork:          r.Fork,
+			DefaultBranch: r.DefaultBranch,
+			Size:          r.Size,
+		})
+	}
+
+	linkHeader := res.Header.Get("Link")
+	hasNext := len(rawList) >= perPage && (linkHeader == "" || strings.Contains(linkHeader, `rel="next"`))
+	return repos, hasNext, nil
 }

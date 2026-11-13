@@ -120,32 +120,6 @@ type RemoteRepo struct {
 	Size          int    `json:"size"`
 }
 
-// Release represents a GitHub release entity.
-type Release struct {
-	ID          int64     `json:"id"`
-	TagName     string    `json:"tag_name"`
-	Name        string    `json:"name"`
-	Body        string    `json:"body"`
-	Draft       bool      `json:"draft"`
-	Prerelease  bool      `json:"prerelease"`
-	HTMLURL     string    `json:"html_url"`
-	CreatedAt   time.Time `json:"created_at"`
-	PublishedAt time.Time `json:"published_at"`
-}
-
-// CreateReleaseOptions holds payload for creating a new release.
-type CreateReleaseOptions struct {
-	Owner                string `json:"owner"`
-	Repo                 string `json:"repo"`
-	TagName              string `json:"tag_name"`
-	TargetCommitish      string `json:"target_commitish,omitempty"`
-	Name                 string `json:"name"`
-	Body                 string `json:"body,omitempty"`
-	Draft                bool   `json:"draft"`
-	Prerelease           bool   `json:"prerelease"`
-	GenerateReleaseNotes bool   `json:"generate_release_notes"`
-}
-
 // AppSettings defines persisted configuration.
 type AppSettings struct {
 	GitPath             string   `json:"gitPath"`

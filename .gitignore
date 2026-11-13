@@ -27,9 +27,15 @@ id_rsa*
 
 # Logs & temp files
 *.log
+*.tmp
+*.bak
+*.old
+*.out
+*.swp
 .DS_Store
 Thumbs.db
 
 # IDE and editors
 .vscode/
 .idea/
+.vs/
