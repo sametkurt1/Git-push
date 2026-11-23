@@ -75,7 +75,47 @@ func TestConfigCorruptJSONFallback(t *testing.T) {
 		t.Fatalf("NewManagerWithDir failed: %v", err)
 	}
 	got := mgr.GetSettings()
-	if got.GitPath != "git" || got.DefaultVisibility != "private" {
+	if got.GitPath != "git" || got.DefaultVisibility != "private" || !got.AutoScanOnStartup {
 		t.Errorf("expected default settings on corrupt json, got %+v", got)
+	}
+}
+
+func TestConfigNormalizationPartialJSONAndUniqueLogIDs(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Partial JSON omits autoScanOnStartup; default (true) must be preserved.
+	if err := os.WriteFile(filepath.Join(tmpDir, ConfigFile), []byte(`{"gitPath":"","defaultVisibility":"invalid"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManagerWithDir(tmpDir)
+	if err != nil {
+		t.Fatalf("NewManagerWithDir failed: %v", err)
+	}
+	got := mgr.GetSettings()
+	if got.GitPath != "git" || got.DefaultVisibility != "private" || !got.AutoScanOnStartup {
+		t.Fatalf("expected normalized defaults for partial JSON, got %+v", got)
+	}
+
+	// SaveSettings with empty fields must normalize in memory too.
+	if err := mgr.SaveSettings(models.AppSettings{GitPath: "   ", DefaultVisibility: "PUBLIC"}); err != nil {
+		t.Fatalf("SaveSettings failed: %v", err)
+	}
+	gotAfter := mgr.GetSettings()
+	if gotAfter.GitPath != "git" || gotAfter.DefaultVisibility != "public" {
+		t.Fatalf("expected normalized settings after SaveSettings, got %+v", gotAfter)
+	}
+
+	// Rapid LogActivity entries must have unique IDs and sanitize URLs & tokens.
+	mgr.LogActivity("clone", tmpDir, "r1", "failed", "https://user:pass@gitlab.com/org/repo.git")
+	mgr.LogActivity("clone", tmpDir, "r2", "failed", "x-access-token:ghp_secret99999999@github.com")
+	history := mgr.GetHistory()
+	if len(history) != 2 {
+		t.Fatalf("expected 2 history items, got %d", len(history))
+	}
+	if history[0].ID == history[1].ID {
+		t.Fatalf("expected unique activity log IDs, both were %q", history[0].ID)
+	}
+	if strings.Contains(history[1].Details, "pass") || strings.Contains(history[0].Details, "ghp_secret") {
+		t.Fatalf("expected secrets sanitized in history, got %+v", history)
 	}
 }

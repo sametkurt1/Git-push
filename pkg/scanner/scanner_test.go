@@ -182,3 +182,55 @@ func TestCloneMissingRepos(t *testing.T) {
 		t.Error("expected progress events to be emitted")
 	}
 }
+
+func TestScanSingleProject_NoRemoteAndNonGitHubRemote(t *testing.T) {
+	ctx := context.Background()
+	gitSvc := git.NewService("")
+	sc := NewScanner(gitSvc, nil)
+
+	// 1. Local git repo with commits and NO remote must report StatusNoRemote (not StatusAhead).
+	noRemoteDir := filepath.Join(t.TempDir(), "local-only")
+	if err := gitSvc.InitRepo(ctx, noRemoteDir); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = gitSvc.Exec(ctx, noRemoteDir, []string{"config", "user.name", "Test"}, nil)
+	_, _, _ = gitSvc.Exec(ctx, noRemoteDir, []string{"config", "user.email", "test@example.com"}, nil)
+	if err := os.WriteFile(filepath.Join(noRemoteDir, "a.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitSvc.Add(ctx, noRemoteDir, "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitSvc.Commit(ctx, noRemoteDir, "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	proj := sc.ScanSingleProject(ctx, noRemoteDir, nil, "", false)
+	if proj.Status != models.StatusNoRemote {
+		t.Fatalf("expected StatusNoRemote for local-only repo with commits, got %v", proj.Status)
+	}
+
+	// 2. Non-GitHub remote must be classified as MatchDifferentRemote with empty GitHubOwner.
+	if err := gitSvc.AddRemote(ctx, noRemoteDir, "origin", "https://gitlab.com/team/app.git"); err != nil {
+		t.Fatal(err)
+	}
+	projGitLab := sc.ScanSingleProject(ctx, noRemoteDir, &models.GitHubUser{Login: "samet"}, "tok", false)
+	if projGitLab.GitHubMatchStatus != models.MatchDifferentRemote {
+		t.Fatalf("expected MatchDifferentRemote for GitLab remote, got %v", projGitLab.GitHubMatchStatus)
+	}
+	if projGitLab.GitHubOwner != "" {
+		t.Fatalf("expected empty GitHubOwner for GitLab remote, got %q", projGitLab.GitHubOwner)
+	}
+}
+
+func TestScanDirectory_ReturnsErrorOnCanceledContext(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "sub1"), 0755)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	sc := NewScanner(git.NewService(""), nil)
+	if _, err := sc.ScanDirectory(ctx, root, nil, "", false); err == nil {
+		t.Fatalf("expected ScanDirectory to return error on canceled context")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/samet/github-push-manager/pkg/models"
@@ -20,13 +21,17 @@ const (
 	MaxHistoryLog = 200
 )
 
-var secretLogRegexes = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)https?://[^\s/@]+@github\.com`),
-	regexp.MustCompile(`(?i)AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+`),
-	regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._-]+`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{10,}`),
-}
+var (
+	activitySeq      atomic.Uint64
+	secretLogRegexes = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)https?://[^\s/@]+@[^\s/]+`),
+		regexp.MustCompile(`x-access-token:[^@\s"']+@`),
+		regexp.MustCompile(`(?i)AUTHORIZATION:\s*basic\s+[A-Za-z0-9+/=]+`),
+		regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._-]+`),
+		regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
+		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{10,}`),
+	}
+)
 
 // Manager handles cross-platform configuration and audit logging.
 type Manager struct {
@@ -35,22 +40,16 @@ type Manager struct {
 	isPortable  bool
 	configPath  string
 	historyPath string
-	settings    *models.AppSettings
+	settings    models.AppSettings
 }
 
 // NewManager initializes the configuration directory based on portability rules and UserConfigDir.
 func NewManager() (*Manager, error) {
-	exePath, err := os.Executable()
-	var baseDir string
-	if err == nil {
+	baseDir := "."
+	if exePath, err := os.Executable(); err == nil {
 		baseDir = filepath.Dir(exePath)
-	} else {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil {
-			baseDir = "."
-		} else {
-			baseDir = wd
-		}
+	} else if wd, wdErr := os.Getwd(); wdErr == nil {
+		baseDir = wd
 	}
 
 	portableDir := filepath.Join(baseDir, "data")
@@ -89,6 +88,7 @@ func newManagerWithDir(dataDir string, isPortable bool) (*Manager, error) {
 		isPortable:  isPortable,
 		configPath:  filepath.Join(dataDir, ConfigFile),
 		historyPath: filepath.Join(dataDir, HistoryFile),
+		settings:    defaultSettings(),
 	}
 
 	mgr.loadSettings()
@@ -99,91 +99,82 @@ func isWritable(dir string) bool {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return false
 	}
-	testFile := filepath.Join(dir, ".write_test")
-	if err := os.WriteFile(testFile, []byte("ok"), 0644); err != nil {
+	f, err := os.CreateTemp(dir, ".write_test_*")
+	if err != nil {
 		return false
 	}
-	if err := os.Remove(testFile); err != nil {
-		return false
-	}
-	return true
+	name := f.Name()
+	_, writeErr := f.WriteString("ok")
+	closeErr := f.Close()
+	removeErr := os.Remove(name)
+	return writeErr == nil && closeErr == nil && removeErr == nil
 }
 
-func (m *Manager) getDefaultSettings() *models.AppSettings {
-	return &models.AppSettings{
+func defaultSettings() models.AppSettings {
+	return models.AppSettings{
 		GitPath:             "git",
 		GitHubToken:         "",
 		LastScannedDir:      "",
-		CustomProjects:      []string{},
 		AutoScanOnStartup:   true,
 		DefaultCommitPrefix: "Update",
 		DefaultVisibility:   "private",
 	}
 }
 
+func normalizeSettings(s models.AppSettings) models.AppSettings {
+	defaults := defaultSettings()
+	s.GitPath = strings.TrimSpace(s.GitPath)
+	if s.GitPath == "" {
+		s.GitPath = defaults.GitPath
+	}
+	s.GitHubToken = strings.TrimSpace(s.GitHubToken)
+	s.LastScannedDir = strings.TrimSpace(s.LastScannedDir)
+	s.DefaultCommitPrefix = strings.TrimSpace(s.DefaultCommitPrefix)
+	if s.DefaultCommitPrefix == "" {
+		s.DefaultCommitPrefix = defaults.DefaultCommitPrefix
+	}
+	if strings.EqualFold(strings.TrimSpace(s.DefaultVisibility), "public") {
+		s.DefaultVisibility = "public"
+	} else {
+		s.DefaultVisibility = defaults.DefaultVisibility
+	}
+	return s
+}
+
 func (m *Manager) loadSettings() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	defaults := m.getDefaultSettings()
+	defaults := defaultSettings()
 	data, err := os.ReadFile(m.configPath)
 	if err != nil {
 		m.settings = defaults
 		return
 	}
 
-	var loaded models.AppSettings
+	loaded := defaults
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		m.settings = defaults
 		return
 	}
 
-	if loaded.GitPath == "" {
-		loaded.GitPath = defaults.GitPath
-	}
-	if loaded.DefaultCommitPrefix == "" {
-		loaded.DefaultCommitPrefix = defaults.DefaultCommitPrefix
-	}
-	if loaded.DefaultVisibility == "" {
-		loaded.DefaultVisibility = defaults.DefaultVisibility
-	}
-	if loaded.CustomProjects == nil {
-		loaded.CustomProjects = []string{}
-	}
-
-	m.settings = &loaded
+	m.settings = normalizeSettings(loaded)
 }
 
-// GetSettings returns a defensive clone of current settings.
+// GetSettings returns a copy of current settings.
 func (m *Manager) GetSettings() models.AppSettings {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-
-	if m.settings == nil {
-		return *m.getDefaultSettings()
-	}
-	clone := *m.settings
-	if m.settings.CustomProjects != nil {
-		clone.CustomProjects = append([]string(nil), m.settings.CustomProjects...)
-	}
-	return clone
+	return m.settings
 }
 
-// SaveSettings persists settings to disk atomically.
+// SaveSettings normalizes and persists settings to disk atomically.
 func (m *Manager) SaveSettings(settings models.AppSettings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(m.configPath), 0755); err != nil {
-		return fmt.Errorf("ayar dizini oluşturulamadı: %w", err)
-	}
-
-	clone := settings
-	if settings.CustomProjects != nil {
-		clone.CustomProjects = append([]string(nil), settings.CustomProjects...)
-	}
-
-	data, err := json.MarshalIndent(clone, "", "  ")
+	normalized := normalizeSettings(settings)
+	data, err := json.MarshalIndent(normalized, "", "  ")
 	if err != nil {
 		return fmt.Errorf("ayarlar JSON formatına dönüştürülemedi: %w", err)
 	}
@@ -192,7 +183,7 @@ func (m *Manager) SaveSettings(settings models.AppSettings) error {
 		return fmt.Errorf("ayarlar dosyasına yazılamadı: %w", err)
 	}
 
-	m.settings = &clone
+	m.settings = normalized
 	return nil
 }
 
@@ -231,8 +222,9 @@ func (m *Manager) LogActivity(action, projectPath, projectName, status, details 
 	}
 
 	now := time.Now()
+	seq := activitySeq.Add(1)
 	newEntry := models.ActivityLog{
-		ID:          now.Format("20060102150405.000"),
+		ID:          fmt.Sprintf("%s-%d", now.Format("20060102150405.000"), seq),
 		Timestamp:   now,
 		Action:      action,
 		ProjectPath: projectPath,
@@ -254,15 +246,38 @@ func (m *Manager) LogActivity(action, projectPath, projectName, status, details 
 }
 
 func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	tmpFile := targetPath + ".tmp"
-	if err := os.WriteFile(tmpFile, data, perm); err != nil {
+
+	tmp, err := os.CreateTemp(dir, filepath.Base(targetPath)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpFile, targetPath); err != nil {
-		_ = os.Remove(tmpFile)
+	tmpPath := tmp.Name()
+
+	cleanup := func(retErr error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return retErr
+	}
+
+	if err := tmp.Chmod(perm); err != nil {
+		return cleanup(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	return nil

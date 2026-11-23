@@ -8,26 +8,28 @@ Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlar
 
 ## ✨ Temel Özellikler
 
-- **📁 Akıllı ve Eşzamanlı Klasör Tarama:** Goroutines ve semaphore (`sync.WaitGroup`) ile alt dizinlerdeki onlarca depoyu saniyeler içinde paralel tarar.
+- **📁 Akıllı ve Eşzamanlı Klasör Tarama:** Goroutines ve semaphore (`sync.WaitGroup`) ile alt dizinlerdeki onlarca depoyu paralel tarar; GitHub API istekleri ayrı hız sınırı semaforuyla kontrol edilir.
 - **⚡ Yüksek Hassasiyetli Git Ayrıştırması:** `git status --porcelain=v2 -z` kullanarak Türkçe karakterli (`Şeyler/günlük şey.txt`) ve boşluklu dosya yollarını hatasız okur.
 - **🛡️ Hassas Dosya (.env) Güvenlik Kalkanı:**
-  - Projede `.env`, `.env.*`, `credentials.json`, `secrets.json`, `*.pem`, `id_rsa` gibi riskli dosyalar varsa kırmızı alarm verir.
+  - Projede `.env`, `.env.*`, `credentials.json`, `secrets.json`, `*.pem`, `id_rsa` gibi riskli dosyalar varsa kırmızı alarm verir (kaynak kod dosyaları için yanlış alarm üretmez).
   - Tek tuşla (`g`) bu dosyaları `.gitignore` içine güvenle ekler.
 - **📄 Otomatik Teknoloji Tespiti & .gitignore Üretici:**
   - Node.js, Python, .NET, Go, Rust, Java, PHP, Ruby, Flutter, Dart ve Web projelerini otomatik tanır.
   - Mevcut `.gitignore` dosyasını ezmeden yalnızca eksik güvenlik kurallarını ekler.
 - **🔄 Akıllı Senkronizasyon & Auto-Rebase Fallback:**
-  - Push işlemi uzak depoda yeni commit'ler olduğu için reddedilirse (`non-fast-forward`), otomatik olarak güvenli `pull --rebase --autostash` çalıştırır ve push'u başarıyla tamamlar.
+  - Push işlemi uzak depoda yeni commit'ler olduğu için reddedilirse (`non-fast-forward`), otomatik olarak güvenli `pull --rebase` çalıştırır; çakışma (conflict) durumunda işlemi güvenle geri alıp çakışan dosyaları raporlar.
+- **📥 İki Yönlü Senkronizasyon (Clone Missing):**
+  - GitHub hesabınızdaki ancak yerel dizinde bulunmayan depoları listeler, seçtiklerinizi eşzamanlı olarak klonlar.
 - **🔒 Güvenli Kimlik Yönetimi:**
-  - Token'lar `.git/config` dosyasına yazılmaz veya `ps` / görev yöneticisinde görünecek şekilde argüman olarak geçilmez.
-  - `-c http.extraHeader=AUTHORIZATION: basic ...` ile geçici bellek içi yetkilendirme kullanılır.
-  - Hata çıktılarındaki token kalıntıları regex temizleyicisi (`SanitizeOutput`) ile otomatik maskelenir.
+  - Token'lar `.git/config` dosyasına yazılmaz ve komut satırı argümanlarına (`argv` / `ps`) geçilmez.
+  - Yalnızca `github.com` HTTPS adreslerine kapsamlandırılmış geçici ortam değişkenleri (`GIT_CONFIG_COUNT` + `http.https://github.com/.extraHeader`) ile yetkilendirme yapılır; üçüncü parti sunuculara token sızmaz.
+  - TUI token girişi maskelenir (`•`) ve hata/geçmiş çıktılarındaki token kalıntıları otomatik maskelenir.
 - **🌐 GitHub API Entegrasyonu:**
-  - Uzak deponun GitHub hesabınızda olup olmadığını sorgular.
+  - Uzak deponun GitHub hesabınızda olup olmadığını sorgular; eksikse tek tuşla (`c`) oluşturup ilk push işlemini tamamlar.
   - **Ağ hatası veya API rate-limit durumunda depoya asla "yok" demez**, "unverified" (doğrulanamadı) olarak raporlar.
 - **💻 Platformlar Arası Taşınabilirlik (Cross-Platform):**
   - `path/filepath` ve `os.UserConfigDir()` ile hem Windows hem Linux uyumlu.
-  - USB bellek veya taşınabilir kullanımda uygulamanın yanındaki `./data` klasörünü otomatik tanır.
+  - Taşınabilir kullanımda uygulamanın yanındaki `./data` klasörünü otomatik tanır.
 
 ---
 
@@ -45,7 +47,7 @@ Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlar
 
 ### Gereksinimler
 - **Go** (v1.22 veya üzeri)
-- **Git** (Sistem PATH üzerinde olmalıdır)
+- **Git** (v2.31 veya üzeri, sistem `PATH` üzerinde olmalıdır)
 
 ### 1. Windows için Derleme (.exe)
 
@@ -68,7 +70,7 @@ make build
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/gpm-linux ./cmd/gpm
 ```
 
-Derlenen binary `bin/` klasörüne çıkacaktır (~15-20 MB tek bir dosya, harici DLL/kütüphane gerektirmez).
+Derlenen binary `bin/` klasörüne çıkacaktır (~8–10 MB tek bir dosya, harici DLL/kütüphane gerektirmez).
 
 ---
 
@@ -83,9 +85,11 @@ Hiçbir parametre vermeden çalıştırıldığında görsel TUI ekranı açıl�
 
 | Tuş | İşlev |
 | :---: | :--- |
-| `↑` / `↓` veya `k` / `j` | Projeler arasında yukarı/aşağı gezinme |
+| `↑` / `↓`, `k` / `j`, `PgUp` / `PgDn`, `Home` / `End` | Projeler arasında gezinme ve kaydırma |
 | `p` | Seçili projeyi stage'e al, commit mesajı sor ve GitHub'a pushla |
 | `l` | Uzak depodan son değişiklikleri çek (`git pull --rebase`) |
+| `m` / `y` | GitHub'da olup yerelde eksik olan depoları seçip klonla |
+| `c` | Seçili projeyi GitHub'da oluştur, bağla ve ilk push'u yap |
 | `g` | Algılanan `.env` / hassas dosyaları `.gitignore`'a ekleyip korumaya al |
 | `i` | Git deposu olmayan klasörde `git init` yapıp `main` dalını kur |
 | `s` / `r` | Klasörü ve depoları yeniden tara |
@@ -106,6 +110,9 @@ Script'lerinizde ve terminal iş akışlarınızda arayüzsüz kullanabilirsiniz
 # Belirli bir projeyi tek komutla add + commit + push yap
 ./bin/gpm.exe --push "C:\Users\Samet\Desktop\Projects\my-app" -m "feat: new release"
 
+# GitHub hesabında olup hedef klasörde eksik olan tüm depoları klonla
+./bin/gpm.exe --clone-missing --dir "C:\Users\Samet\Desktop\Projects"
+
 # Versiyon bilgisi
 ./bin/gpm.exe --version
 ```
@@ -114,8 +121,8 @@ Script'lerinizde ve terminal iş akışlarınızda arayüzsüz kullanabilirsiniz
 
 ## 🧪 Testleri Çalıştırma
 
-Go birim testlerini (Git çıktısı temizleyici, hassas dosya dedektörü, URL ayrıştırıcı, ayar motoru) çalıştırmak için:
+Tüm Go birim testlerini race detector ile çalıştırmak için:
 
 ```bash
-go test -v ./pkg/...
+go test -v -race ./...
 ```

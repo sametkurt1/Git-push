@@ -19,7 +19,7 @@ linux:
 
 test:
 	@echo "Running Go unit tests..."
-	go test -v ./pkg/...
+	go test -v -race ./...
 
 clean:
-	@rm -rf $(BUILD_DIR)
+	@rm -f $(BUILD_DIR)/$(BINARY_NAME).exe $(BUILD_DIR)/$(BINARY_NAME)-linux

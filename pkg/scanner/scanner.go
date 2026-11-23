@@ -55,7 +55,7 @@ func NewScanner(gitService *git.Service, githubClient *github.Client) *Scanner {
 		gitService:       gitService,
 		githubClient:     githubClient,
 		scanLimit:        6, // Max 6 concurrent disk/git scans
-		remoteCheckLimit: 3, // Max 3 concurrent remote network requests
+		remoteCheckLimit: 3, // Max 3 concurrent GitHub API requests
 	}
 }
 
@@ -67,7 +67,38 @@ func (s *Scanner) ScanSingleProject(
 	token string,
 	refreshRemote bool,
 ) *models.Project {
-	cleanPath := filepath.Clean(projectPath)
+	return s.scanSingleProject(ctx, projectPath, currentUser, token, refreshRemote, nil, nil)
+}
+
+func (s *Scanner) scanSingleProject(
+	ctx context.Context,
+	projectPath string,
+	currentUser *models.GitHubUser,
+	token string,
+	refreshRemote bool,
+	knownIsGit *bool,
+	remoteSem chan struct{},
+) *models.Project {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" {
+		return &models.Project{
+			Name:              "project",
+			TechStack:         models.StackGeneral,
+			Status:            models.StatusError,
+			GitHubMatchStatus: models.MatchUnknown,
+			Error:             "Dizin belirtilmedi",
+			UpdatedAt:         time.Now(),
+		}
+	}
+
+	cleanPath := filepath.Clean(trimmed)
+	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
+		cleanPath = absPath
+	}
 	name := filepath.Base(cleanPath)
 	if name == "" || name == "." {
 		name = "project"
@@ -88,12 +119,16 @@ func (s *Scanner) ScanSingleProject(
 		}
 	}
 
-	isGit := s.gitService.IsGitRepo(cleanPath)
-	techStack := s.gitService.DetectTechStack(cleanPath)
-	hasGitIgnore := false
-	if _, err := os.Stat(filepath.Join(cleanPath, ".gitignore")); err == nil {
-		hasGitIgnore = true
+	isGit := false
+	if knownIsGit != nil {
+		isGit = *knownIsGit
+	} else {
+		isGit = s.gitService.IsGitRepo(cleanPath)
 	}
+
+	techStack := s.gitService.DetectTechStack(cleanPath)
+	_, giErr := os.Stat(filepath.Join(cleanPath, ".gitignore"))
+	hasGitIgnore := giErr == nil
 
 	project := &models.Project{
 		Path:              cleanPath,
@@ -117,8 +152,8 @@ func (s *Scanner) ScanSingleProject(
 		project.GitHubMatchStatus = models.MatchNotGit
 		project.SensitiveFilesFound = s.gitService.DetectSensitiveFiles(ctx, cleanPath, nil)
 
-		if currentUser != nil && token != "" && refreshRemote && s.githubClient != nil {
-			res := s.githubClient.CheckRepoExists(ctx, token, currentUser.Login, cleanRepoName)
+		if currentUser != nil && strings.TrimSpace(token) != "" && refreshRemote && s.githubClient != nil {
+			res := s.checkRepoWithLimit(ctx, token, currentUser.Login, cleanRepoName, remoteSem)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
 			if res.Exists != nil && !*res.Exists {
@@ -128,103 +163,111 @@ func (s *Scanner) ScanSingleProject(
 		return project
 	}
 
-	// Git status v2 parsing
-	statusV2, statusErr := s.gitService.GetStatusV2(ctx, cleanPath)
-	if statusErr != nil {
-		project.Error = statusErr.Error()
-	} else if statusV2 != nil {
-		project.GitBranch = statusV2.Branch
-		project.AheadCount = statusV2.Ahead
-		project.BehindCount = statusV2.Behind
-		project.HasUpstream = statusV2.HasUpstream
-		project.ChangedFiles = statusV2.Files
-		project.ChangesCount = len(statusV2.Files)
+	// Single-lock, minimal-subprocess repository inspection
+	insp, inspErr := s.gitService.InspectRepo(ctx, cleanPath)
+	if inspErr != nil {
+		project.Error = inspErr.Error()
+		project.Status = models.StatusError
+		return project
 	}
 
-	// Remote info
-	remoteURL, hasRemote, _ := s.gitService.GetRemoteInfo(ctx, cleanPath, "origin")
-	project.RemoteURL = remoteURL
-	project.HasRemote = hasRemote
+	if insp.StatusErr != nil {
+		project.Error = insp.StatusErr.Error()
+	} else if insp.Status != nil {
+		project.GitBranch = insp.Status.Branch
+		project.AheadCount = insp.Status.Ahead
+		project.BehindCount = insp.Status.Behind
+		project.HasUpstream = insp.Status.HasUpstream
+		project.ChangedFiles = insp.Status.Files
+		project.ChangesCount = len(insp.Status.Files)
+	}
+
+	project.RemoteURL = insp.RemoteURL
+	project.HasRemote = insp.HasRemote
+	project.LastCommit = insp.LastCommit
+	project.SensitiveFilesFound = insp.SensitiveFiles
+	project.OversizedFiles = insp.OversizedFiles
 
 	// Parse owner/repo from GitHub remote URL
 	isGitHubRemote := false
-	if hasRemote {
-		owner, repo := parseRemoteURL(remoteURL)
+	if project.HasRemote {
+		owner, repo := parseRemoteURL(project.RemoteURL)
 		if owner != "" && repo != "" {
 			isGitHubRemote = true
 			project.GitHubOwner = owner
 			project.GitHubRepo = repo
+		} else {
+			project.GitHubOwner = ""
+			project.GitHubMatchStatus = models.MatchDifferentRemote
 		}
 	}
 
-	// Last commit
-	if lastCommit, err := s.gitService.GetLastCommit(ctx, cleanPath); err == nil {
-		project.LastCommit = lastCommit
-	}
-
-	// Sensitive files detection
-	project.SensitiveFilesFound = s.gitService.DetectSensitiveFiles(ctx, cleanPath, project.ChangedFiles)
-
-	// Oversized files check (>100MB)
-	project.OversizedFiles = s.gitService.CheckOversizedFiles(cleanPath, git.DefaultFileLimitBytes)
-
-	// Verify GitHub remote status if credentials are present or GitHub remote is configured
-	if refreshRemote && s.githubClient != nil && (token != "" || isGitHubRemote) {
-		owner := project.GitHubOwner
-		repo := project.GitHubRepo
-		if owner == "" && currentUser != nil {
-			owner = currentUser.Login
-		}
-		if repo == "" {
-			repo = cleanRepoName
-		}
-
-		if owner != "" && repo != "" && (!hasRemote || isGitHubRemote) {
-			res := s.githubClient.CheckRepoExists(ctx, token, owner, repo)
+	// Verify GitHub remote status if credentials are present or a GitHub remote is configured
+	if !project.HasRemote {
+		project.GitHubMatchStatus = models.MatchNoRemote
+		if refreshRemote && s.githubClient != nil && strings.TrimSpace(token) != "" && project.GitHubOwner != "" && project.GitHubRepo != "" {
+			res := s.checkRepoWithLimit(ctx, token, project.GitHubOwner, project.GitHubRepo, remoteSem)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
 			project.IsRemoteEmpty = res.IsEmpty
-
-			if !project.HasRemote {
-				project.GitHubMatchStatus = models.MatchNoRemote
-			} else if res.Exists != nil && *res.Exists {
-				if currentUser != nil && !strings.EqualFold(owner, currentUser.Login) {
-					project.GitHubMatchStatus = models.MatchDifferentRemote
-				} else {
-					project.GitHubMatchStatus = models.MatchMatched
-				}
-			} else if res.Exists != nil && !*res.Exists {
-				project.GitHubMatchStatus = models.MatchNotOnGitHub
-			} else {
-				project.GitHubMatchStatus = models.MatchUnverified
-			}
-		} else if !project.HasRemote {
-			project.GitHubMatchStatus = models.MatchNoRemote
 		}
-	} else if !project.HasRemote {
-		project.GitHubMatchStatus = models.MatchNoRemote
+	} else if isGitHubRemote && refreshRemote && s.githubClient != nil {
+		res := s.checkRepoWithLimit(ctx, token, project.GitHubOwner, project.GitHubRepo, remoteSem)
+		project.GitHubExists = res.Exists
+		project.GitHubHTMLURL = res.HTMLURL
+		project.IsRemoteEmpty = res.IsEmpty
+
+		switch {
+		case res.Exists != nil && *res.Exists:
+			if currentUser != nil && !strings.EqualFold(project.GitHubOwner, currentUser.Login) {
+				project.GitHubMatchStatus = models.MatchDifferentRemote
+			} else {
+				project.GitHubMatchStatus = models.MatchMatched
+			}
+		case res.Exists != nil && !*res.Exists:
+			project.GitHubMatchStatus = models.MatchNotOnGitHub
+		default:
+			project.GitHubMatchStatus = models.MatchUnverified
+		}
 	}
 
 	// Determine final project status
-	if project.Error != "" {
+	switch {
+	case project.Error != "":
 		project.Status = models.StatusError
-	} else if project.GitHubMatchStatus == models.MatchNotOnGitHub || (project.GitHubExists != nil && !*project.GitHubExists) {
+	case project.GitHubMatchStatus == models.MatchNotOnGitHub || (project.GitHubExists != nil && !*project.GitHubExists):
 		project.Status = models.StatusNotOnGitHub
-	} else if project.ChangesCount > 0 {
+	case project.ChangesCount > 0:
 		project.Status = models.StatusHasChanges
-	} else if project.AheadCount > 0 && project.BehindCount > 0 {
-		project.Status = models.StatusDiverged
-	} else if project.AheadCount > 0 {
-		project.Status = models.StatusAhead
-	} else if project.BehindCount > 0 {
-		project.Status = models.StatusBehind
-	} else if !project.HasRemote {
+	case !project.HasRemote:
 		project.Status = models.StatusNoRemote
-	} else {
+	case project.AheadCount > 0 && project.BehindCount > 0:
+		project.Status = models.StatusDiverged
+	case project.AheadCount > 0:
+		project.Status = models.StatusAhead
+	case project.BehindCount > 0:
+		project.Status = models.StatusBehind
+	default:
 		project.Status = models.StatusClean
 	}
 
 	return project
+}
+
+func (s *Scanner) checkRepoWithLimit(
+	ctx context.Context,
+	token, owner, repo string,
+	remoteSem chan struct{},
+) *github.RepoCheckResult {
+	if remoteSem != nil {
+		select {
+		case remoteSem <- struct{}{}:
+			defer func() { <-remoteSem }()
+		case <-ctx.Done():
+			return &github.RepoCheckResult{Exists: nil, Error: ctx.Err().Error()}
+		}
+	}
+	return s.githubClient.CheckRepoExists(ctx, token, owner, repo)
 }
 
 // ScanDirectory scans immediate subdirectories concurrently.
@@ -239,24 +282,35 @@ func (s *Scanner) ScanDirectory(
 		ctx = context.Background()
 	}
 
-	cleanRoot := filepath.Clean(rootDir)
+	trimmed := strings.TrimSpace(rootDir)
+	if trimmed == "" {
+		return nil, fmt.Errorf("taranacak dizin belirtilmedi")
+	}
+
+	cleanRoot := filepath.Clean(trimmed)
+	if absRoot, absErr := filepath.Abs(cleanRoot); absErr == nil {
+		cleanRoot = absRoot
+	}
 	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
 		return nil, fmt.Errorf("dizin okunamadı (%s): %w", cleanRoot, err)
 	}
 
-	var targets []string
+	type scanTarget struct {
+		path       string
+		knownIsGit *bool
+	}
+
+	var targets []scanTarget
 	rootIsGit := s.gitService.IsGitRepo(cleanRoot)
 	if rootIsGit {
-		targets = append(targets, cleanRoot)
+		t := true
+		targets = append(targets, scanTarget{path: cleanRoot, knownIsGit: &t})
 	}
 
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if ignoredDirs[strings.ToLower(name)] {
+		if strings.HasPrefix(name, ".") || ignoredDirs[strings.ToLower(name)] {
 			continue
 		}
 
@@ -267,24 +321,31 @@ func (s *Scanner) ScanDirectory(
 		}
 
 		// If root itself is already a git repo, only include nested sub-repositories.
-		if rootIsGit && !s.gitService.IsGitRepo(full) {
+		if rootIsGit {
+			if !s.gitService.IsGitRepo(full) {
+				continue
+			}
+			t := true
+			targets = append(targets, scanTarget{path: full, knownIsGit: &t})
 			continue
 		}
-		targets = append(targets, full)
+
+		targets = append(targets, scanTarget{path: full})
 	}
 
 	if len(targets) == 0 {
 		return nil, nil
 	}
 
-	sem := make(chan struct{}, s.scanLimit)
+	sem := make(chan struct{}, maxInt(1, s.scanLimit))
+	remoteSem := make(chan struct{}, maxInt(1, s.remoteCheckLimit))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var projects []*models.Project
+	projects := make([]*models.Project, 0, len(targets))
 
 	for _, target := range targets {
 		wg.Add(1)
-		go func(path string) {
+		go func(t scanTarget) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -293,7 +354,7 @@ func (s *Scanner) ScanDirectory(
 				return
 			}
 
-			p := s.ScanSingleProject(ctx, path, currentUser, token, refreshRemote)
+			p := s.scanSingleProject(ctx, t.path, currentUser, token, refreshRemote, t.knownIsGit, remoteSem)
 			if p != nil {
 				mu.Lock()
 				projects = append(projects, p)
@@ -304,27 +365,28 @@ func (s *Scanner) ScanDirectory(
 
 	wg.Wait()
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return projects, fmt.Errorf("tarama kesildi: %w", ctxErr)
+	}
+
 	// Sort prioritized: urgency first, then alphabetically by name.
 	priority := func(p *models.Project) int {
-		if len(p.SensitiveFilesFound) > 0 {
+		switch {
+		case len(p.SensitiveFilesFound) > 0:
 			return 0
-		}
-		if p.Status == models.StatusError {
+		case p.Status == models.StatusError:
 			return 1
-		}
-		if !p.IsGitRepo {
+		case !p.IsGitRepo:
 			return 2
-		}
-		if !p.HasRemote || p.GitHubMatchStatus == models.MatchNotOnGitHub {
+		case !p.HasRemote || p.GitHubMatchStatus == models.MatchNotOnGitHub:
 			return 3
-		}
-		if p.Status == models.StatusDiverged || p.Status == models.StatusBehind {
+		case p.Status == models.StatusDiverged || p.Status == models.StatusBehind:
 			return 4
-		}
-		if p.ChangesCount > 0 || p.AheadCount > 0 {
+		case p.ChangesCount > 0 || p.AheadCount > 0:
 			return 5
+		default:
+			return 6
 		}
-		return 6
 	}
 
 	sort.Slice(projects, func(i, j int) bool {
@@ -368,8 +430,7 @@ func parseRemoteURL(remoteURL string) (string, string) {
 	}
 
 	// Fallback regex
-	m := reGitHubRemoteFallback.FindStringSubmatch(raw)
-	if len(m) >= 3 {
+	if m := reGitHubRemoteFallback.FindStringSubmatch(raw); len(m) >= 3 {
 		return m[1], m[2]
 	}
 
@@ -423,7 +484,7 @@ func (s *Scanner) FindMissingRepos(ctx context.Context, rootDir string, token st
 	return s.FilterMissingRepos(rootDir, remoteRepos), nil
 }
 
-// CloneProgressCallback receives real-time progress events for repository clones.
+// CloneProgressCallback receives serialized real-time progress events for repository clones.
 type CloneProgressCallback func(repoName, status, message string, percent int, err error)
 
 // CloneResult captures the outcome of an individual repository clone.
@@ -451,9 +512,13 @@ func (s *Scanner) CloneMissingRepos(
 		concurrency = 3
 	}
 
+	results := make([]CloneResult, len(missingRepos))
+	if len(missingRepos) == 0 {
+		return results
+	}
+
 	cleanRoot := filepath.Clean(rootDir)
 	if err := os.MkdirAll(cleanRoot, 0755); err != nil {
-		results := make([]CloneResult, len(missingRepos))
 		for i, r := range missingRepos {
 			results[i] = CloneResult{
 				RepoName: r.Name,
@@ -465,9 +530,14 @@ func (s *Scanner) CloneMissingRepos(
 		return results
 	}
 
-	results := make([]CloneResult, len(missingRepos))
-	if len(missingRepos) == 0 {
-		return results
+	var progressMu sync.Mutex
+	emitProgress := func(repoName, status, message string, percent int, err error) {
+		if onProgress == nil {
+			return
+		}
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		onProgress(repoName, status, message, percent, err)
 	}
 
 	sem := make(chan struct{}, concurrency)
@@ -479,13 +549,23 @@ func (s *Scanner) CloneMissingRepos(
 			defer wg.Done()
 
 			safeName := strings.TrimSpace(r.Name)
-			if safeName == "" || safeName == "." || safeName == ".." || strings.ContainsAny(safeName, `/\`) {
+			if safeName == "" || safeName == "." || safeName == ".." || strings.ContainsAny(safeName, `/\:*?"<>|`) {
 				err := fmt.Errorf("geçersiz depo adı: %q", r.Name)
 				results[idx] = CloneResult{RepoName: r.Name, Success: false, Error: err}
-				if onProgress != nil {
-					onProgress(r.Name, "error", fmt.Sprintf("Geçersiz depo adı [%s]: %v", r.Name, err), 0, err)
-				}
+				emitProgress(r.Name, "error", fmt.Sprintf("Geçersiz depo adı [%s]: %v", r.Name, err), 0, err)
 				return
+			}
+
+			cloneURL := strings.TrimSpace(r.CloneURL)
+			if cloneURL == "" {
+				owner := strings.TrimSpace(r.Owner)
+				if owner == "" {
+					err := fmt.Errorf("klonlama URL'si ve depo sahibi eksik (%s)", r.Name)
+					results[idx] = CloneResult{RepoName: r.Name, Success: false, Error: err}
+					emitProgress(r.Name, "error", fmt.Sprintf("Klonlama başarısız [%s]: %v", r.Name, err), 0, err)
+					return
+				}
+				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", owner, safeName)
 			}
 
 			targetDir := filepath.Join(cleanRoot, safeName)
@@ -500,28 +580,17 @@ func (s *Scanner) CloneMissingRepos(
 					Success:  false,
 					Error:    ctx.Err(),
 				}
-				if onProgress != nil {
-					onProgress(r.Name, "error", fmt.Sprintf("Klonlama iptal edildi [%s]: %v", r.Name, ctx.Err()), 0, ctx.Err())
-				}
+				emitProgress(r.Name, "error", fmt.Sprintf("Klonlama iptal edildi [%s]: %v", r.Name, ctx.Err()), 0, ctx.Err())
 				return
 			}
 
-			if onProgress != nil {
-				onProgress(r.Name, "started", fmt.Sprintf("Klonlanıyor [%s]...", r.Name), 0, nil)
-			}
-
-			cloneURL := r.CloneURL
-			if cloneURL == "" {
-				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", r.Owner, safeName)
-			}
+			emitProgress(r.Name, "started", fmt.Sprintf("Klonlanıyor [%s]...", r.Name), 0, nil)
 
 			cloneCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
 
 			err := s.gitService.Clone(cloneCtx, cloneURL, targetDir, token, username, func(msg string, pct int) {
-				if onProgress != nil {
-					onProgress(r.Name, "progress", fmt.Sprintf("Klonlanıyor [%s]: %s", r.Name, msg), pct, nil)
-				}
+				emitProgress(r.Name, "progress", fmt.Sprintf("Klonlanıyor [%s]: %s", r.Name, msg), pct, nil)
 			})
 
 			if err != nil {
@@ -531,22 +600,26 @@ func (s *Scanner) CloneMissingRepos(
 					Success:  false,
 					Error:    err,
 				}
-				if onProgress != nil {
-					onProgress(r.Name, "error", fmt.Sprintf("Klonlama başarısız [%s]: %v", r.Name, err), 0, err)
-				}
-			} else {
-				results[idx] = CloneResult{
-					RepoName: r.Name,
-					Path:     targetDir,
-					Success:  true,
-				}
-				if onProgress != nil {
-					onProgress(r.Name, "success", fmt.Sprintf("Başarıyla klonlandı [%s]", r.Name), 100, nil)
-				}
+				emitProgress(r.Name, "error", fmt.Sprintf("Klonlama başarısız [%s]: %v", r.Name, err), 0, err)
+				return
 			}
+
+			results[idx] = CloneResult{
+				RepoName: r.Name,
+				Path:     targetDir,
+				Success:  true,
+			}
+			emitProgress(r.Name, "success", fmt.Sprintf("Başarıyla klonlandı [%s]", r.Name), 100, nil)
 		}(i, repo)
 	}
 
 	wg.Wait()
 	return results
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

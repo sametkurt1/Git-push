@@ -29,4 +29,12 @@ func TestResolveTargetDir(t *testing.T) {
 	if !filepath.IsAbs(dir3) {
 		t.Errorf("expected absolute cwd path, got %q", dir3)
 	}
+
+	dir4, err := resolveTargetDir(".", "")
+	if err != nil {
+		t.Fatalf("resolveTargetDir dot failed: %v", err)
+	}
+	if !filepath.IsAbs(dir4) || filepath.Base(dir4) == "." {
+		t.Errorf("expected resolved absolute path for '.', got %q", dir4)
+	}
 }

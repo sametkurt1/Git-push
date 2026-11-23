@@ -21,7 +21,7 @@ func setupTestModel(t *testing.T) Model {
 	if err != nil {
 		t.Fatalf("NewManagerWithDir failed: %v", err)
 	}
-	m := NewModel(gitSvc, ghClient, cfgMgr, ".")
+	m := NewModel(gitSvc, ghClient, cfgMgr, t.TempDir())
 	m.width = 100
 	m.height = 30
 	m.token = "fake-token"
@@ -93,6 +93,9 @@ func TestCloneMissingFlow_SelectAndClone(t *testing.T) {
 
 	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = newM.(Model)
+	if m.cloneCancel != nil {
+		t.Cleanup(m.cloneCancel)
+	}
 
 	if m.mode != modeActionBusy {
 		t.Fatalf("expected modeActionBusy after confirming clone, got %v", m.mode)
@@ -232,5 +235,105 @@ func TestInputDirValidation(t *testing.T) {
 	}
 	if m.currentDir != origDir {
 		t.Fatalf("expected currentDir to remain %q, got %q", origDir, m.currentDir)
+	}
+}
+
+func TestPostActionRescanPreservesStatusAndTracksSelection(t *testing.T) {
+	m := setupTestModel(t)
+	m.projects = []*models.Project{
+		{Path: "/p/alpha", Name: "alpha"},
+		{Path: "/p/beta", Name: "beta"},
+	}
+	m.selectedIndex = 1
+
+	newM, cmd := m.Update(actionResultMsg{success: false, message: "Push failed: conflict in main.go"})
+	m = newM.(Model)
+	if cmd == nil {
+		t.Fatalf("expected background refresh cmd after actionResultMsg")
+	}
+	if !strings.Contains(m.statusText, "Push failed: conflict in main.go") {
+		t.Fatalf("expected error statusText, got %q", m.statusText)
+	}
+
+	// Simulate background rescan where 'beta' moved to index 0 after re-sorting.
+	newM, _ = m.Update(scanResultMsg{
+		projects: []*models.Project{
+			{Path: "/p/beta", Name: "beta"},
+			{Path: "/p/alpha", Name: "alpha"},
+		},
+		preserveStatus: true,
+	})
+	m = newM.(Model)
+	if !strings.Contains(m.statusText, "Push failed: conflict in main.go") {
+		t.Fatalf("expected action statusText to be preserved after background rescan, got %q", m.statusText)
+	}
+	if m.selectedIndex != 0 || m.projects[m.selectedIndex].Path != "/p/beta" {
+		t.Fatalf("expected selection to follow /p/beta to index 0, got idx=%d", m.selectedIndex)
+	}
+}
+
+func TestProjectListViewportScrolling(t *testing.T) {
+	m := setupTestModel(t)
+	m.height = 20 // visible count = 8
+	for i := 0; i < 20; i++ {
+		m.projects = append(m.projects, &models.Project{
+			Path:      "/p/proj",
+			Name:      "proj",
+			TechStack: models.StackGo,
+			IsGitRepo: true,
+		})
+	}
+
+	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	m = newM.(Model)
+	if m.selectedIndex != 19 {
+		t.Fatalf("expected selectedIndex 19 after End, got %d", m.selectedIndex)
+	}
+	if m.projectScrollOffset <= 0 {
+		t.Fatalf("expected positive projectScrollOffset after scrolling to end, got %d", m.projectScrollOffset)
+	}
+
+	view := m.View()
+	if !strings.Contains(view, "Showing") {
+		t.Fatalf("expected scroll indicator in View() when projects exceed viewport")
+	}
+}
+
+func TestTokenInputMaskedAndPushGuards(t *testing.T) {
+	m := setupTestModel(t)
+	m.token = "ghp_super_secret_token_999"
+
+	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m = newM.(Model)
+	if m.mode != modeInputToken {
+		t.Fatalf("expected modeInputToken, got %v", m.mode)
+	}
+	view := m.View()
+	if strings.Contains(view, "ghp_super_secret_token_999") {
+		t.Fatalf("token must be masked in View(), never rendered in plaintext")
+	}
+
+	// Cancel token modal and test push guard on repo without remote.
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = newM.(Model)
+	m.projects = []*models.Project{
+		{Path: "/p/local", Name: "local", IsGitRepo: true, HasRemote: false},
+	}
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = newM.(Model)
+	if m.mode != modeNormal {
+		t.Fatalf("expected push on no-remote repo to fail fast in modeNormal, got %v", m.mode)
+	}
+
+	// With remote & sensitive file, opening commit modal must show secret warning.
+	m.projects[0].HasRemote = true
+	m.projects[0].SensitiveFilesFound = []string{".env"}
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = newM.(Model)
+	if m.mode != modeInputCommit {
+		t.Fatalf("expected modeInputCommit, got %v", m.mode)
+	}
+	if !strings.Contains(m.View(), "sensitive file(s) unignored") {
+		t.Fatalf("expected secret leak warning inside commit modal")
 	}
 }

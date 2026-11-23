@@ -446,3 +446,167 @@ func TestExec_StderrCallbackNoLeak(t *testing.T) {
 		},
 	})
 }
+
+func TestBuildAuthConfig_ScopedToGitHubAndNoArgvSecret(t *testing.T) {
+	svc := NewService("")
+
+	args, env := svc.BuildAuthConfig("ghp_supersecret12345", "samet", "https://github.com/samet/repo.git")
+	if len(args) != 2 || args[0] != "-c" || args[1] != "credential.helper=" {
+		t.Fatalf("unexpected auth args: %v", args)
+	}
+	for _, a := range args {
+		if strings.Contains(a, "ghp_supersecret12345") || strings.Contains(strings.ToLower(a), "authorization") {
+			t.Fatalf("token leaked into CLI args: %q", a)
+		}
+	}
+	if env["GIT_CONFIG_COUNT"] != "1" || env["GIT_CONFIG_KEY_0"] != "http.https://github.com/.extraHeader" {
+		t.Fatalf("unexpected auth env keys: %+v", env)
+	}
+	if !strings.HasPrefix(env["GIT_CONFIG_VALUE_0"], "AUTHORIZATION: basic ") {
+		t.Fatalf("expected AUTHORIZATION basic header in env, got %q", env["GIT_CONFIG_VALUE_0"])
+	}
+
+	// Non-GitHub hosts, SSH URLs, and local paths must NOT receive GitHub PAT.
+	for _, remoteURL := range []string{
+		"https://gitlab.com/org/repo.git",
+		"git@github.com:samet/repo.git",
+		"ssh://git@github.com/samet/repo.git",
+		filepath.Join("C:", "repos", "bare.git"),
+	} {
+		a, e := svc.BuildAuthConfig("ghp_supersecret12345", "samet", remoteURL)
+		if len(a) != 0 || len(e) != 0 {
+			t.Errorf("expected no GitHub auth for %q, got args=%v env=%v", remoteURL, a, e)
+		}
+	}
+}
+
+func TestIsSensitivePath_NoSourceCodeFalsePositives(t *testing.T) {
+	svc := NewService("")
+
+	nonSensitive := []string{
+		"pkg/auth/secret_service.go",
+		"src/credentials_helper.ts",
+		"secrets.example.json",
+		".env.template",
+		"id_rsa.pub",
+	}
+	for _, f := range nonSensitive {
+		if svc.IsSensitivePath(f) {
+			t.Errorf("expected %q NOT to be flagged as sensitive", f)
+		}
+	}
+
+	if got := svc.SanitizeOutput("fatal: https://user:secretpass@gitlab.com/org/repo.git"); got != "fatal: https://***@gitlab.com/org/repo.git" {
+		t.Errorf("unexpected generic URL sanitization: %q", got)
+	}
+}
+
+func TestDetectSensitiveFiles_NonGitRespectsGitIgnore(t *testing.T) {
+	svc := NewService("")
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("API_KEY=123"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	foundBefore := svc.DetectSensitiveFiles(ctx, dir, nil)
+	if len(foundBefore) != 1 || foundBefore[0] != ".env" {
+		t.Fatalf("expected .env to be detected before protection, got %v", foundBefore)
+	}
+
+	if err := svc.AddSensitiveToGitIgnore(dir, []string{".env", "./.env"}); err != nil {
+		t.Fatalf("AddSensitiveToGitIgnore failed: %v", err)
+	}
+
+	foundAfter := svc.DetectSensitiveFiles(ctx, dir, nil)
+	if len(foundAfter) != 0 {
+		t.Fatalf("expected .env to be ignored after AddSensitiveToGitIgnore on non-git dir, got %v", foundAfter)
+	}
+}
+
+func TestCheckOversizedFiles_IgnoresGitIgnoredUntracked(t *testing.T) {
+	svc := NewService("")
+	repoDir := filepath.Join(t.TempDir(), "oversized-repo")
+	setupTestRepoWithIdentity(t, svc, repoDir)
+
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored.bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 2048)
+	if err := os.WriteFile(filepath.Join(repoDir, "ignored.bin"), payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "unignored.bin"), payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	found := svc.CheckOversizedFiles(repoDir, 1024)
+	if len(found) != 1 || found[0] != "unignored.bin" {
+		t.Fatalf("expected only unignored.bin, got %v", found)
+	}
+
+	insp, err := svc.InspectRepo(context.Background(), repoDir)
+	if err != nil {
+		t.Fatalf("InspectRepo failed: %v", err)
+	}
+	if insp.Status == nil || insp.Status.Branch != "main" {
+		t.Fatalf("expected InspectRepo branch main, got %+v", insp.Status)
+	}
+}
+
+func TestStageCommitAndPush_FailFastNoMutation(t *testing.T) {
+	svc := NewService("")
+	ctx := context.Background()
+	repoDir := filepath.Join(t.TempDir(), "no-remote-repo")
+	setupTestRepoWithIdentity(t, svc, repoDir)
+
+	if err := os.WriteFile(filepath.Join(repoDir, "hello.txt"), []byte("hi"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Must fail with ErrNoRemote BEFORE staging or creating any commit.
+	err := svc.StageCommitAndPush(ctx, repoDir, "origin", "should not commit", "", "", nil)
+	if !errors.Is(err, ErrNoRemote) {
+		t.Fatalf("expected ErrNoRemote, got %v", err)
+	}
+
+	st, stErr := svc.GetStatusV2(ctx, repoDir)
+	if stErr != nil {
+		t.Fatal(stErr)
+	}
+	if st.HasCommits {
+		t.Fatalf("StageCommitAndPush must not create commits when remote is missing")
+	}
+	if len(st.Files) != 1 || st.Files[0].Staged {
+		t.Fatalf("StageCommitAndPush must not stage files when remote is missing, got %+v", st.Files)
+	}
+
+	// Whitespace path must be rejected cleanly.
+	if svc.IsGitRepo("   ") {
+		t.Fatalf("IsGitRepo must return false for whitespace path")
+	}
+	if err := svc.ValidateRepo(ctx, "   "); err == nil {
+		t.Fatalf("ValidateRepo must fail for whitespace path")
+	}
+}
+
+func TestDetectTechStack_FlutterVsDart(t *testing.T) {
+	svc := NewService("")
+
+	flutterDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(flutterDir, "pubspec.yaml"), []byte("name: app\ndependencies:\n  flutter:\n    sdk: flutter\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.DetectTechStack(flutterDir); got != models.StackFlutter {
+		t.Errorf("expected StackFlutter, got %v", got)
+	}
+
+	dartDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dartDir, "pubspec.yaml"), []byte("name: cli\nenvironment:\n  sdk: '>=3.0.0'\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.DetectTechStack(dartDir); got != models.StackDart {
+		t.Errorf("expected StackDart, got %v", got)
+	}
+}

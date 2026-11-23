@@ -178,3 +178,57 @@ func TestVerifyToken_Errors(t *testing.T) {
 		t.Fatalf("expected rate limit error, got %v", err)
 	}
 }
+
+func TestCreateRepository_UpdatesCacheAndIsolatesTokens(t *testing.T) {
+	var created bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/samet/new-app":
+			if r.Header.Get("Authorization") == "" || !created {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"html_url":"https://github.com/samet/new-app","clone_url":"https://github.com/samet/new-app.git","private":true,"size":0}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/user/repos":
+			created = true
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1,"name":"new-app","full_name":"samet/new-app","owner":{"login":"samet"},"html_url":"https://github.com/samet/new-app","clone_url":"https://github.com/samet/new-app.git","private":true,"default_branch":"main"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient()
+	client.SetBaseURL(server.URL)
+	ctx := context.Background()
+
+	// Seed 404 miss for both anonymous and authenticated scopes.
+	anonMiss := client.CheckRepoExists(ctx, "", "samet", "new-app")
+	if anonMiss.Exists == nil || *anonMiss.Exists {
+		t.Fatalf("expected anonymous 404 miss, got %+v", anonMiss)
+	}
+	authMiss := client.CheckRepoExists(ctx, "tok-1", "samet", "new-app")
+	if authMiss.Exists == nil || *authMiss.Exists {
+		t.Fatalf("expected authenticated 404 miss before create, got %+v", authMiss)
+	}
+
+	// Create repository -> cache for tok-1 must immediately flip to Exists=true.
+	repo, err := client.CreateRepository(ctx, "tok-1", CreateRepoRequest{Name: "new-app", Private: true})
+	if err != nil || repo.FullName != "samet/new-app" {
+		t.Fatalf("CreateRepository failed: repo=%+v err=%v", repo, err)
+	}
+
+	afterCreate := client.CheckRepoExists(ctx, "tok-1", "samet", "new-app")
+	if afterCreate.Exists == nil || !*afterCreate.Exists {
+		t.Fatalf("expected cached Exists=true immediately after CreateRepository, got %+v", afterCreate)
+	}
+
+	// Anonymous scope remains isolated from tok-1 cache.
+	anonStill := client.CheckRepoExists(ctx, "", "samet", "new-app")
+	if anonStill.Exists == nil || *anonStill.Exists {
+		t.Fatalf("expected anonymous scope not to read authenticated private repo cache")
+	}
+}

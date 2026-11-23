@@ -122,13 +122,12 @@ type RemoteRepo struct {
 
 // AppSettings defines persisted configuration.
 type AppSettings struct {
-	GitPath             string   `json:"gitPath"`
-	GitHubToken         string   `json:"githubToken"`
-	LastScannedDir      string   `json:"lastScannedDir"`
-	CustomProjects      []string `json:"customProjects"`
-	AutoScanOnStartup   bool     `json:"autoScanOnStartup"`
-	DefaultCommitPrefix string   `json:"defaultCommitPrefix"`
-	DefaultVisibility   string   `json:"defaultVisibility"` // "private" or "public"
+	GitPath             string `json:"gitPath"`
+	GitHubToken         string `json:"githubToken"`
+	LastScannedDir      string `json:"lastScannedDir"`
+	AutoScanOnStartup   bool   `json:"autoScanOnStartup"`
+	DefaultCommitPrefix string `json:"defaultCommitPrefix"`
+	DefaultVisibility   string `json:"defaultVisibility"` // "private" or "public"
 }
 
 // ActivityLog represents an audited action.
