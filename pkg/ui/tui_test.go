@@ -337,3 +337,40 @@ func TestTokenInputMaskedAndPushGuards(t *testing.T) {
 		t.Fatalf("expected secret leak warning inside commit modal")
 	}
 }
+
+func TestNativeInputAndANSIRenderer(t *testing.T) {
+	var in tuiInput
+	in.Configure("placeholder", "", false, 40)
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Şehir")})
+	in.Update(tea.KeyMsg{Type: tea.KeySpace})
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Projesi")})
+	if got := in.Value(); got != "Şehir Projesi" {
+		t.Fatalf("unexpected input value: %q", got)
+	}
+	in.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if got := in.Value(); got != "Şehir Projes" {
+		t.Fatalf("unexpected value after backspace: %q", got)
+	}
+	in.Update(tea.KeyMsg{Type: tea.KeyHome})
+	in.Update(tea.KeyMsg{Type: tea.KeyDelete})
+	if got := in.Value(); got != "ehir Projes" {
+		t.Fatalf("unexpected value after home+delete: %q", got)
+	}
+	in.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	in.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if got := in.Value(); got != "" {
+		t.Fatalf("expected empty value after ctrl+u, got %q", got)
+	}
+
+	if w := visualWidth(successStyle.Render("Şehir")); w != 5 {
+		t.Fatalf("expected visualWidth 5 for styled Turkish word, got %d", w)
+	}
+	box := boxBorder.Width(24).Render("hello\nworld")
+	if !strings.Contains(box, "╭") || !strings.Contains(box, "╰") {
+		t.Fatalf("expected rounded box border, got %q", box)
+	}
+	joined := joinHorizontal("A\nB", "  ", "1")
+	if len(strings.Split(joined, "\n")) != 2 {
+		t.Fatalf("expected 2 joined rows, got %q", joined)
+	}
+}

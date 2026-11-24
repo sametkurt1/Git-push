@@ -3,8 +3,6 @@ bin/
 *.exe
 *.exe~
 *.dll
-*.so
-*.dylib
 *.test
 
 # Local data & portable storage
@@ -25,15 +23,15 @@ client_secret*.json
 id_rsa*
 .npmrc
 
-# Logs & temp files
+# Logs & Windows temp files
 *.log
 *.tmp
 *.bak
 *.old
 *.out
 *.swp
-.DS_Store
 Thumbs.db
+desktop.ini
 
 # IDE and editors
 .vscode/

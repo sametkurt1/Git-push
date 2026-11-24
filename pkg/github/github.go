@@ -1,18 +1,21 @@
+//go:build windows
+
 package github
 
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
+	"hash/fnv"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/samet/github-push-manager/pkg/models"
 )
@@ -26,15 +29,46 @@ const (
 	repoCacheMissTTL   = 10 * time.Second
 	maxPaginationPages = 100
 	maxResponseBytes   = 10 << 20 // 10 MiB safety cap
+
+	// WinHTTP Win32 constants
+	winhttpAccessTypeDefaultProxy   = 0
+	winhttpAccessTypeAutomaticProxy = 4
+	winhttpFlagSecure               = 0x00800000
+	winhttpAddReqFlagAdd            = 0x20000000
+	winhttpAddReqFlagReplace        = 0x80000000
+	winhttpQueryStatusCode          = 19
+	winhttpQueryCustom              = 65535
+	winhttpQueryFlagNumber          = 0x20000000
+	winhttpOptionDecompression      = 118
+	winhttpDecompressionFlagAll     = 0x00000003 // GZIP | DEFLATE
+	errInsufficientBuffer           = syscall.Errno(122)
 )
 
-// Client handles GitHub REST API interactions.
+var (
+	winhttpDLL              = syscall.NewLazyDLL("winhttp.dll")
+	procWinHttpOpen         = winhttpDLL.NewProc("WinHttpOpen")
+	procWinHttpConnect      = winhttpDLL.NewProc("WinHttpConnect")
+	procWinHttpOpenRequest  = winhttpDLL.NewProc("WinHttpOpenRequest")
+	procWinHttpSetOption    = winhttpDLL.NewProc("WinHttpSetOption")
+	procWinHttpSetTimeouts  = winhttpDLL.NewProc("WinHttpSetTimeouts")
+	procWinHttpAddHeaders   = winhttpDLL.NewProc("WinHttpAddRequestHeaders")
+	procWinHttpSendRequest  = winhttpDLL.NewProc("WinHttpSendRequest")
+	procWinHttpRecvResponse = winhttpDLL.NewProc("WinHttpReceiveResponse")
+	procWinHttpQueryHeaders = winhttpDLL.NewProc("WinHttpQueryHeaders")
+	procWinHttpQueryAvail   = winhttpDLL.NewProc("WinHttpQueryDataAvailable")
+	procWinHttpReadData     = winhttpDLL.NewProc("WinHttpReadData")
+	procWinHttpCloseHandle  = winhttpDLL.NewProc("WinHttpCloseHandle")
+)
+
+// Client handles GitHub REST API interactions via native Windows WinHTTP (Schannel TLS + system proxy).
 type Client struct {
-	httpClient *http.Client
-	baseMu     sync.RWMutex
-	baseURL    string
-	cacheMu    sync.RWMutex
-	repoCache  map[string]repoCacheEntry
+	sessionMu sync.Mutex
+	hSession  uintptr
+
+	baseMu    sync.RWMutex
+	baseURL   string
+	cacheMu   sync.RWMutex
+	repoCache map[string]repoCacheEntry
 }
 
 type repoCacheEntry struct {
@@ -82,21 +116,69 @@ func (p ghRepoPayload) toRemoteRepo() models.RemoteRepo {
 	}
 }
 
-// NewClient initializes a new GitHub API Client with connection pooling.
-func NewClient() *Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 20
-	transport.MaxIdleConnsPerHost = 10
-	transport.IdleConnTimeout = 90 * time.Second
+type winHTTPResponse struct {
+	StatusCode         int
+	Body               []byte
+	RateLimitRemaining string
+	Link               string
+}
 
+// NewClient initializes a new native Windows GitHub API Client.
+func NewClient() *Client {
 	return &Client{
-		httpClient: &http.Client{
-			Timeout:   DefaultTimeout,
-			Transport: transport,
-		},
 		baseURL:   APIBaseURL,
 		repoCache: make(map[string]repoCacheEntry),
 	}
+}
+
+// Close releases the underlying WinHTTP session handle.
+func (c *Client) Close() {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.hSession != 0 {
+		_, _, _ = procWinHttpCloseHandle.Call(c.hSession)
+		c.hSession = 0
+	}
+}
+
+func (c *Client) getSession() (uintptr, error) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.hSession != 0 {
+		return c.hSession, nil
+	}
+
+	agent, err := syscall.UTF16PtrFromString("GitHub-Push-Manager-Go")
+	if err != nil {
+		return 0, err
+	}
+
+	h, _, callErr := procWinHttpOpen.Call(
+		uintptr(unsafe.Pointer(agent)),
+		winhttpAccessTypeAutomaticProxy,
+		0, 0, 0,
+	)
+	if h == 0 {
+		h, _, callErr = procWinHttpOpen.Call(
+			uintptr(unsafe.Pointer(agent)),
+			winhttpAccessTypeDefaultProxy,
+			0, 0, 0,
+		)
+	}
+	if h == 0 {
+		return 0, fmt.Errorf("WinHTTP oturumu başlatılamadı: %w", callErr)
+	}
+
+	decomp := uint32(winhttpDecompressionFlagAll)
+	_, _, _ = procWinHttpSetOption.Call(
+		h,
+		winhttpOptionDecompression,
+		uintptr(unsafe.Pointer(&decomp)),
+		uintptr(unsafe.Sizeof(decomp)),
+	)
+
+	c.hSession = h
+	return h, nil
 }
 
 // ClearCache flushes the in-memory repository cache.
@@ -129,16 +211,13 @@ func ensureTimeout(ctx context.Context, fallback time.Duration) (context.Context
 	return context.WithTimeout(ctx, fallback)
 }
 
-func drainBody(r io.Reader) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(r, 64*1024))
-}
-
 func repoCacheKey(token, owner, repo string) string {
 	tok := strings.TrimSpace(token)
 	scope := "anon"
 	if tok != "" {
-		sum := sha256.Sum256([]byte(tok))
-		scope = hex.EncodeToString(sum[:8])
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(tok))
+		scope = strconv.FormatUint(h.Sum64(), 16)
 	}
 	return fmt.Sprintf("%s:%s/%s", scope, strings.ToLower(owner), strings.ToLower(repo))
 }
@@ -146,8 +225,8 @@ func repoCacheKey(token, owner, repo string) string {
 func (c *Client) putCacheEntry(key string, entry repoCacheEntry) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	now := time.Now()
 	if len(c.repoCache) > 256 {
+		now := time.Now()
 		for k, v := range c.repoCache {
 			if now.After(v.expiresAt) {
 				delete(c.repoCache, k)
@@ -157,25 +236,216 @@ func (c *Client) putCacheEntry(key string, entry repoCacheEntry) {
 	c.repoCache[key] = entry
 }
 
-func (c *Client) buildRequest(ctx context.Context, method, endpoint, token string, body io.Reader) (*http.Request, error) {
-	reqURL := fmt.Sprintf("%s%s", c.getBaseURL(), endpoint)
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
+func (c *Client) doRequest(ctx context.Context, method, endpoint, token string, body []byte) (*winHTTPResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	hSession, err := c.getSession()
 	if err != nil {
-		return nil, fmt.Errorf("GitHub API isteği oluşturulamadı: %w", err)
+		return nil, err
 	}
 
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", APIVersion)
-	req.Header.Set("User-Agent", "GitHub-Push-Manager-Go")
+	u, err := url.Parse(c.getBaseURL() + endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("GitHub API URL geçersiz: %w", err)
+	}
 
+	isHTTPS := strings.EqualFold(u.Scheme, "https")
+	port := 80
+	if isHTTPS {
+		port = 443
+	}
+	if p := u.Port(); p != "" {
+		if parsed, pErr := strconv.Atoi(p); pErr == nil && parsed > 0 {
+			port = parsed
+		}
+	}
+
+	hostPtr, err := syscall.UTF16PtrFromString(u.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	hConnect, _, callErr := procWinHttpConnect.Call(hSession, uintptr(unsafe.Pointer(hostPtr)), uintptr(port), 0)
+	if hConnect == 0 {
+		return nil, fmt.Errorf("GitHub sunucusuna bağlanılamadı: %w", callErr)
+	}
+	defer procWinHttpCloseHandle.Call(hConnect)
+
+	verbPtr, err := syscall.UTF16PtrFromString(method)
+	if err != nil {
+		return nil, err
+	}
+	objPtr, err := syscall.UTF16PtrFromString(u.RequestURI())
+	if err != nil {
+		return nil, err
+	}
+
+	flags := uintptr(0)
+	if isHTTPS {
+		flags = winhttpFlagSecure
+	}
+	hRequest, _, callErr := procWinHttpOpenRequest.Call(
+		hConnect,
+		uintptr(unsafe.Pointer(verbPtr)),
+		uintptr(unsafe.Pointer(objPtr)),
+		0, 0, 0, flags,
+	)
+	if hRequest == 0 {
+		return nil, fmt.Errorf("GitHub API isteği oluşturulamadı: %w", callErr)
+	}
+	defer procWinHttpCloseHandle.Call(hRequest)
+
+	timeoutMs := int32(DefaultTimeout / time.Millisecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		timeoutMs = int32(rem / time.Millisecond)
+		if timeoutMs < 1000 {
+			timeoutMs = 1000
+		}
+	}
+	connectMs := timeoutMs
+	if connectMs > 15000 {
+		connectMs = 15000
+	}
+	_, _, _ = procWinHttpSetTimeouts.Call(
+		hRequest,
+		uintptr(connectMs),
+		uintptr(connectMs),
+		uintptr(timeoutMs),
+		uintptr(timeoutMs),
+	)
+
+	var hdr strings.Builder
+	hdr.WriteString("Accept: application/vnd.github+json\r\n")
+	hdr.WriteString("X-GitHub-Api-Version: " + APIVersion + "\r\n")
 	if tok := strings.TrimSpace(token); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+		hdr.WriteString("Authorization: Bearer " + tok + "\r\n")
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if len(body) > 0 {
+		hdr.WriteString("Content-Type: application/json\r\n")
 	}
 
-	return req, nil
+	hdrPtr, err := syscall.UTF16PtrFromString(hdr.String())
+	if err != nil {
+		return nil, err
+	}
+	_, _, _ = procWinHttpAddHeaders.Call(
+		hRequest,
+		uintptr(unsafe.Pointer(hdrPtr)),
+		^uintptr(0),
+		winhttpAddReqFlagAdd|winhttpAddReqFlagReplace,
+	)
+
+	var bodyPtr uintptr
+	bodyLen := uintptr(len(body))
+	if len(body) > 0 {
+		bodyPtr = uintptr(unsafe.Pointer(&body[0]))
+	}
+	ok, _, sendErr := procWinHttpSendRequest.Call(hRequest, 0, 0, bodyPtr, bodyLen, bodyLen, 0)
+	runtime.KeepAlive(body)
+	if ok == 0 {
+		return nil, fmt.Errorf("GitHub API'ye ulaşılamadı: %w", sendErr)
+	}
+
+	ok, _, recvErr := procWinHttpRecvResponse.Call(hRequest, 0)
+	if ok == 0 {
+		return nil, fmt.Errorf("GitHub API yanıtı alınamadı: %w", recvErr)
+	}
+
+	var statusCode uint32
+	statusSize := uint32(unsafe.Sizeof(statusCode))
+	ok, _, qErr := procWinHttpQueryHeaders.Call(
+		hRequest,
+		winhttpQueryStatusCode|winhttpQueryFlagNumber,
+		0,
+		uintptr(unsafe.Pointer(&statusCode)),
+		uintptr(unsafe.Pointer(&statusSize)),
+		0,
+	)
+	if ok == 0 {
+		return nil, fmt.Errorf("HTTP durum kodu okunamadı: %w", qErr)
+	}
+
+	var respBuf bytes.Buffer
+	chunk := make([]byte, 16*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var avail uint32
+		ok, _, availErr := procWinHttpQueryAvail.Call(hRequest, uintptr(unsafe.Pointer(&avail)))
+		if ok == 0 {
+			return nil, fmt.Errorf("yanıt akışı okunamadı: %w", availErr)
+		}
+		if avail == 0 {
+			break
+		}
+
+		toRead := int(avail)
+		if toRead > len(chunk) {
+			toRead = len(chunk)
+		}
+		var readN uint32
+		ok, _, readErr := procWinHttpReadData.Call(
+			hRequest,
+			uintptr(unsafe.Pointer(&chunk[0])),
+			uintptr(toRead),
+			uintptr(unsafe.Pointer(&readN)),
+		)
+		if ok == 0 {
+			return nil, fmt.Errorf("yanıt gövdesi okunamadı: %w", readErr)
+		}
+		if readN == 0 {
+			break
+		}
+		if respBuf.Len()+int(readN) > maxResponseBytes {
+			return nil, fmt.Errorf("GitHub API yanıtı güvenlik sınırını aştı")
+		}
+		respBuf.Write(chunk[:readN])
+	}
+
+	return &winHTTPResponse{
+		StatusCode:         int(statusCode),
+		Body:               respBuf.Bytes(),
+		RateLimitRemaining: queryCustomHeader(hRequest, "x-ratelimit-remaining"),
+		Link:               queryCustomHeader(hRequest, "Link"),
+	}, nil
+}
+
+func queryCustomHeader(hRequest uintptr, name string) string {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 256)
+	byteLen := uint32(len(buf) * 2)
+	ok, _, callErr := procWinHttpQueryHeaders.Call(
+		hRequest,
+		winhttpQueryCustom,
+		uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&byteLen)),
+		0,
+	)
+	if ok == 0 && callErr == errInsufficientBuffer && byteLen > 0 {
+		buf = make([]uint16, byteLen/2+1)
+		ok, _, _ = procWinHttpQueryHeaders.Call(
+			hRequest,
+			winhttpQueryCustom,
+			uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&byteLen)),
+			0,
+		)
+	}
+	if ok == 0 || byteLen == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:byteLen/2])
 }
 
 // VerifyToken validates the Personal Access Token against /user.
@@ -187,24 +457,17 @@ func (c *Client) VerifyToken(ctx context.Context, token string) (*models.GitHubU
 	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
 	defer cancel()
 
-	req, err := c.buildRequest(reqCtx, http.MethodGet, "/user", token, nil)
+	res, err := c.doRequest(reqCtx, "GET", "/user", token, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GitHub API'ye ulaşılamadı: %w", err)
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		drainBody(res.Body)
+	if res.StatusCode != 200 {
 		switch res.StatusCode {
-		case http.StatusUnauthorized:
+		case 401:
 			return nil, fmt.Errorf("geçersiz veya süresi dolmuş GitHub token (401)")
-		case http.StatusForbidden, http.StatusTooManyRequests:
-			if res.Header.Get("x-ratelimit-remaining") == "0" || res.StatusCode == http.StatusTooManyRequests {
+		case 403, 429:
+			if res.RateLimitRemaining == "0" || res.StatusCode == 429 {
 				return nil, fmt.Errorf("GitHub API hız sınırına (rate limit) ulaşıldı; lütfen daha sonra tekrar deneyin")
 			}
 			return nil, fmt.Errorf("erişim reddedildi (403); token izinlerini kontrol edin")
@@ -214,10 +477,9 @@ func (c *Client) VerifyToken(ctx context.Context, token string) (*models.GitHubU
 	}
 
 	var data models.GitHubUser
-	if err := json.NewDecoder(io.LimitReader(res.Body, maxResponseBytes)).Decode(&data); err != nil {
+	if err := json.Unmarshal(res.Body, &data); err != nil {
 		return nil, fmt.Errorf("GitHub kullanıcı yanıtı ayrıştırılamadı: %w", err)
 	}
-
 	if data.Name == "" {
 		data.Name = data.Login
 	}
@@ -263,31 +525,22 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 	defer cancel()
 
 	endpoint := fmt.Sprintf("/repos/%s/%s", url.PathEscape(cleanOwner), url.PathEscape(cleanRepo))
-	req, err := c.buildRequest(reqCtx, http.MethodGet, endpoint, token, nil)
-	if err != nil {
-		return &RepoCheckResult{Exists: nil, Error: err.Error()}
-	}
-
-	res, err := c.httpClient.Do(req)
+	res, err := c.doRequest(reqCtx, "GET", endpoint, token, nil)
 	if err != nil {
 		return &RepoCheckResult{Exists: nil, Error: fmt.Sprintf("ağ hatası: %v", err)}
 	}
-	defer res.Body.Close()
 
-	if res.StatusCode == http.StatusOK {
+	switch res.StatusCode {
+	case 200:
 		var payload struct {
 			HTMLURL  string `json:"html_url"`
 			CloneURL string `json:"clone_url"`
 			Private  bool   `json:"private"`
 			Size     int    `json:"size"`
 		}
-		if err := json.NewDecoder(io.LimitReader(res.Body, maxResponseBytes)).Decode(&payload); err != nil {
-			return &RepoCheckResult{
-				Exists: nil,
-				Error:  fmt.Sprintf("GitHub depo yanıtı ayrıştırılamadı: %v", err),
-			}
+		if err := json.Unmarshal(res.Body, &payload); err != nil {
+			return &RepoCheckResult{Exists: nil, Error: fmt.Sprintf("GitHub depo yanıtı ayrıştırılamadı: %v", err)}
 		}
-
 		t := true
 		c.putCacheEntry(cacheKey, repoCacheEntry{
 			exists:    true,
@@ -304,29 +557,20 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 			IsPrivate: payload.Private,
 			IsEmpty:   payload.Size == 0,
 		}
-	}
-
-	drainBody(res.Body)
-
-	switch res.StatusCode {
-	case http.StatusNotFound:
+	case 404:
 		f := false
 		c.putCacheEntry(cacheKey, repoCacheEntry{
 			exists:    false,
 			expiresAt: time.Now().Add(repoCacheMissTTL),
 		})
 		return &RepoCheckResult{Exists: &f}
-	case http.StatusUnauthorized:
-		return &RepoCheckResult{
-			Exists: nil,
-			Error:  "GitHub token geçersiz veya süresi dolmuş (401)",
-		}
-	case http.StatusForbidden, http.StatusTooManyRequests:
-		rem := res.Header.Get("x-ratelimit-remaining")
-		if rem != "" {
+	case 401:
+		return &RepoCheckResult{Exists: nil, Error: "GitHub token geçersiz veya süresi dolmuş (401)"}
+	case 403, 429:
+		if res.RateLimitRemaining != "" {
 			return &RepoCheckResult{
 				Exists: nil,
-				Error:  fmt.Sprintf("GitHub API hız sınırı / yetki kısıtı (kalan: %s) - durum doğrulanamadı", rem),
+				Error:  fmt.Sprintf("GitHub API hız sınırı / yetki kısıtı (kalan: %s) - durum doğrulanamadı", res.RateLimitRemaining),
 			}
 		}
 		return &RepoCheckResult{
@@ -334,10 +578,7 @@ func (c *Client) CheckRepoExists(ctx context.Context, token, owner, repo string)
 			Error:  fmt.Sprintf("GitHub API hız sınırı / yetki kısıtı (HTTP %d) - durum doğrulanamadı", res.StatusCode),
 		}
 	default:
-		return &RepoCheckResult{
-			Exists: nil,
-			Error:  fmt.Sprintf("GitHub API HTTP %d yanıtı döndürdü", res.StatusCode),
-		}
+		return &RepoCheckResult{Exists: nil, Error: fmt.Sprintf("GitHub API HTTP %d yanıtı döndürdü", res.StatusCode)}
 	}
 }
 
@@ -363,35 +604,29 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
 	defer cancel()
 
-	httpReq, err := c.buildRequest(reqCtx, http.MethodPost, "/user/repos", token, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-
-	res, err := c.httpClient.Do(httpReq)
+	res, err := c.doRequest(reqCtx, "POST", "/user/repos", token, bodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("GitHub API'ye bağlanılamadı: %w", err)
 	}
-	defer res.Body.Close()
 
-	if res.StatusCode != http.StatusCreated {
+	if res.StatusCode != 201 {
 		var errData struct {
 			Message string `json:"message"`
 			Errors  []struct {
 				Message string `json:"message"`
 			} `json:"errors"`
 		}
-		_ = json.NewDecoder(io.LimitReader(res.Body, 64*1024)).Decode(&errData)
+		_ = json.Unmarshal(res.Body, &errData)
 		detail := errData.Message
 		if len(errData.Errors) > 0 && errData.Errors[0].Message != "" {
 			detail = errData.Errors[0].Message
 		}
 		switch res.StatusCode {
-		case http.StatusUnauthorized:
+		case 401:
 			return nil, fmt.Errorf("GitHub token geçersiz veya süresi dolmuş (401)")
-		case http.StatusForbidden:
+		case 403:
 			return nil, fmt.Errorf("depo oluşturma yetkisi reddedildi (403); token 'repo' iznine sahip olmayabilir (%s)", detail)
-		case http.StatusUnprocessableEntity:
+		case 422:
 			return nil, fmt.Errorf("depo zaten mevcut veya geçersiz ad (%s)", detail)
 		default:
 			return nil, fmt.Errorf("depo oluşturulamadı (HTTP %d): %s", res.StatusCode, detail)
@@ -399,7 +634,7 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 	}
 
 	var data ghRepoPayload
-	if err := json.NewDecoder(io.LimitReader(res.Body, maxResponseBytes)).Decode(&data); err != nil {
+	if err := json.Unmarshal(res.Body, &data); err != nil {
 		return nil, fmt.Errorf("GitHub depo oluşturma yanıtı ayrıştırılamadı: %w", err)
 	}
 
@@ -449,24 +684,17 @@ func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.Remo
 
 func (c *Client) fetchUserReposPage(ctx context.Context, token string, page, perPage int) ([]models.RemoteRepo, bool, error) {
 	endpoint := fmt.Sprintf("/user/repos?per_page=%d&page=%d&affiliation=owner&sort=updated", perPage, page)
-	req, err := c.buildRequest(ctx, http.MethodGet, endpoint, token, nil)
-	if err != nil {
-		return nil, false, err
-	}
-
-	res, err := c.httpClient.Do(req)
+	res, err := c.doRequest(ctx, "GET", endpoint, token, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("GitHub depoları alınamadı: %w", err)
 	}
-	defer res.Body.Close()
 
-	if res.StatusCode != http.StatusOK {
-		drainBody(res.Body)
+	if res.StatusCode != 200 {
 		switch res.StatusCode {
-		case http.StatusUnauthorized:
+		case 401:
 			return nil, false, fmt.Errorf("GitHub token geçersiz veya süresi dolmuş (401)")
-		case http.StatusForbidden, http.StatusTooManyRequests:
-			if res.Header.Get("x-ratelimit-remaining") == "0" || res.StatusCode == http.StatusTooManyRequests {
+		case 403, 429:
+			if res.RateLimitRemaining == "0" || res.StatusCode == 429 {
 				return nil, false, fmt.Errorf("GitHub API hız sınırına (rate limit) ulaşıldı (HTTP %d)", res.StatusCode)
 			}
 			return nil, false, fmt.Errorf("GitHub API yetki hatası (HTTP %d)", res.StatusCode)
@@ -476,7 +704,7 @@ func (c *Client) fetchUserReposPage(ctx context.Context, token string, page, per
 	}
 
 	var rawList []ghRepoPayload
-	if err := json.NewDecoder(io.LimitReader(res.Body, maxResponseBytes)).Decode(&rawList); err != nil {
+	if err := json.Unmarshal(res.Body, &rawList); err != nil {
 		return nil, false, fmt.Errorf("GitHub depo listesi ayrıştırılamadı: %w", err)
 	}
 
@@ -485,7 +713,6 @@ func (c *Client) fetchUserReposPage(ctx context.Context, token string, page, per
 		repos = append(repos, r.toRemoteRepo())
 	}
 
-	linkHeader := res.Header.Get("Link")
-	hasNext := len(rawList) >= perPage && (linkHeader == "" || strings.Contains(linkHeader, `rel="next"`))
+	hasNext := len(rawList) >= perPage && (res.Link == "" || strings.Contains(res.Link, `rel="next"`))
 	return repos, hasNext, nil
 }

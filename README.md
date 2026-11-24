@@ -1,6 +1,6 @@
-# 🚀 GitHub Push Manager (Go Single-Binary)
+# 🚀 GitHub Push Manager (Windows Single-Binary)
 
-Windows ve Linux için geliştirilmiş; hızlı, hafif, modern ve güvenli **tek binary (single-binary)** Git & GitHub yönetim aracı.
+Windows için özel olarak optimize edilmiş; hafif, hızlı ve güvenli **tek binary (`gpm.exe`)** Git & GitHub yönetim aracı.
 
 Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlarıyla uğraşmak yerine; ister interaktif **Terminal Arayüzü (TUI)** ile, ister tek satırlık **CLI komutlarıyla** tüm projelerinizi anında yönetin.
 
@@ -8,79 +8,66 @@ Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlar
 
 ## ✨ Temel Özellikler
 
-- **📁 Akıllı ve Eşzamanlı Klasör Tarama:** Goroutines ve semaphore (`sync.WaitGroup`) ile alt dizinlerdeki onlarca depoyu paralel tarar; GitHub API istekleri ayrı hız sınırı semaforuyla kontrol edilir.
-- **⚡ Yüksek Hassasiyetli Git Ayrıştırması:** `git status --porcelain=v2 -z` kullanarak Türkçe karakterli (`Şeyler/günlük şey.txt`) ve boşluklu dosya yollarını hatasız okur.
+- **🪟 Windows Yerel Optimizasyon:**
+  - GitHub API istekleri Go'nun ağır `net/http` + `crypto/tls` yığını yerine doğrudan **Windows yerel WinHTTP (`winhttp.dll`)** motoru üzerinden çalışır (yerel Schannel TLS 1.3, Windows sertifika deposu, otomatik sistem proxy desteği ve çok daha küçük `.exe` boyutu).
+  - `CREATE_NO_WINDOW` bayrağıyla pencere açıp kapatma parlaması olmadan, `core.fscache=true` NTFS önbelleğiyle hızlı Git taraması yapar.
+  - `git.exe` sistem `PATH` içinde bulunamazsa standart Windows Git kurulum yollarını (`Program Files\Git\cmd\git.exe` vb.) otomatik bulur.
+- **📁 Eşzamanlı Klasör Tarama:** Goroutines ve semaforlar ile onlarca depoyu paralel tarar; GitHub API istekleri ayrı hız sınırı semaforuyla kontrol edilir.
+- **⚡ Yüksek Hassasiyetli Git Ayrıştırması:** `git status --porcelain=v2 -z` kullanarak Türkçe karakterli (`Şeyler\günlük şey.txt`) ve boşluklu dosya yollarını hatasız okur.
 - **🛡️ Hassas Dosya (.env) Güvenlik Kalkanı:**
-  - Projede `.env`, `.env.*`, `credentials.json`, `secrets.json`, `*.pem`, `id_rsa` gibi riskli dosyalar varsa kırmızı alarm verir (kaynak kod dosyaları için yanlış alarm üretmez).
+  - `.env`, `.env.*`, `credentials.json`, `secrets.json`, `*.pem`, `id_rsa` gibi riskli dosyalar için kırmızı alarm verir (kaynak kod dosyalarında yanlış alarm üretmez).
   - Tek tuşla (`g`) bu dosyaları `.gitignore` içine güvenle ekler.
 - **📄 Otomatik Teknoloji Tespiti & .gitignore Üretici:**
-  - Node.js, Python, .NET, Go, Rust, Java, PHP, Ruby, Flutter, Dart ve Web projelerini otomatik tanır.
-  - Mevcut `.gitignore` dosyasını ezmeden yalnızca eksik güvenlik kurallarını ekler.
+  - Node.js, Python, .NET, Go, Rust, Java, PHP, Ruby, Flutter, Dart ve Web projelerini tanır; mevcut `.gitignore` dosyasını ezmeden yalnızca eksik kuralları ekler.
 - **🔄 Akıllı Senkronizasyon & Auto-Rebase Fallback:**
-  - Push işlemi uzak depoda yeni commit'ler olduğu için reddedilirse (`non-fast-forward`), otomatik olarak güvenli `pull --rebase` çalıştırır; çakışma (conflict) durumunda işlemi güvenle geri alıp çakışan dosyaları raporlar.
+  - Push işlemi `non-fast-forward` nedeniyle reddedilirse güvenli `pull --rebase` çalıştırır; çakışma durumunda işlemi geri alıp çakışan dosyaları raporlar.
 - **📥 İki Yönlü Senkronizasyon (Clone Missing):**
-  - GitHub hesabınızdaki ancak yerel dizinde bulunmayan depoları listeler, seçtiklerinizi eşzamanlı olarak klonlar.
+  - GitHub hesabınızda olup yerelde eksik olan depoları listeler, seçtiklerinizi eşzamanlı klonlar.
 - **🔒 Güvenli Kimlik Yönetimi:**
-  - Token'lar `.git/config` dosyasına yazılmaz ve komut satırı argümanlarına (`argv` / `ps`) geçilmez.
-  - Yalnızca `github.com` HTTPS adreslerine kapsamlandırılmış geçici ortam değişkenleri (`GIT_CONFIG_COUNT` + `http.https://github.com/.extraHeader`) ile yetkilendirme yapılır; üçüncü parti sunuculara token sızmaz.
-  - TUI token girişi maskelenir (`•`) ve hata/geçmiş çıktılarındaki token kalıntıları otomatik maskelenir.
-- **🌐 GitHub API Entegrasyonu:**
-  - Uzak deponun GitHub hesabınızda olup olmadığını sorgular; eksikse tek tuşla (`c`) oluşturup ilk push işlemini tamamlar.
-  - **Ağ hatası veya API rate-limit durumunda depoya asla "yok" demez**, "unverified" (doğrulanamadı) olarak raporlar.
-- **💻 Platformlar Arası Taşınabilirlik (Cross-Platform):**
-  - `path/filepath` ve `os.UserConfigDir()` ile hem Windows hem Linux uyumlu.
-  - Taşınabilir kullanımda uygulamanın yanındaki `./data` klasörünü otomatik tanır.
+  - Token'lar `.git/config` dosyasına yazılmaz ve komut satırı argümanlarına (`argv`) geçilmez.
+  - Yalnızca `github.com` HTTPS adreslerine kapsamlandırılmış geçici ortam değişkenleri (`GIT_CONFIG_COUNT` + `http.https://github.com/.extraHeader`) kullanılır.
+  - TUI token girişi maskelenir (`•`) ve log/hata çıktılarındaki token kalıntıları otomatik temizlenir.
+- **💾 Taşınabilir (Portable) Mod:**
+  - `gpm.exe` yanındaki `.\data` klasörünü otomatik kullanır; salt-okunur konumda `%APPDATA%\github-push-manager` dizinine düşer.
 
 ---
 
 ## 🛠️ Teknoloji Yığını
 
-- **Dil:** Go 1.22+ (Idiomatic, Type-Safe, High-Concurrency)
-- **Arayüz (TUI):** [Charmbracelet Bubble Tea](https://github.com/charmbracelet/bubbletea) & [Lip Gloss](https://github.com/charmbracelet/lipgloss)
-- **Git Entegrasyonu:** Go Standart Kütüphanesi (`os/exec` - CGO bağımsız)
-- **GitHub API:** Go Standart Kütüphanesi (`net/http`)
-- **Derleme:** 100% Bağımsız Tek Binary (`CGO_ENABLED=0`)
+- **Dil:** Go 1.22+ (Windows x64, `CGO_ENABLED=0`)
+- **Arayüz (TUI):** [Charmbracelet Bubble Tea](https://github.com/charmbracelet/bubbletea) + dahili hafif Windows VT100 stil/kutu motoru
+- **GitHub API:** Windows Native WinHTTP (`winhttp.dll`)
+- **Git Entegrasyonu:** `os/exec` + Git for Windows (`core.fscache=true`, `CREATE_NO_WINDOW`)
 
 ---
 
-## 🚀 Derleme ve Kurulum
+## 🚀 Derleme
 
 ### Gereksinimler
+- **Windows 10 / 11 (x64)**
 - **Go** (v1.22 veya üzeri)
-- **Git** (v2.31 veya üzeri, sistem `PATH` üzerinde olmalıdır)
+- **Git for Windows**
 
-### 1. Windows için Derleme (.exe)
-
-Sağlanan PowerShell betiği ile:
+### PowerShell ile Derleme
 ```powershell
-./build.ps1
+powershell -ExecutionPolicy Bypass -File ./build.ps1
 ```
 
 Veya doğrudan `go build` ile:
 ```powershell
 $env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -ldflags="-s -w" -o bin/gpm.exe ./cmd/gpm
+go build -trimpath -ldflags="-s -w -buildid=" -o bin/gpm.exe ./cmd/gpm
 ```
 
-### 2. Linux / macOS için Derleme
-
-```bash
-make build
-# veya
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/gpm-linux ./cmd/gpm
-```
-
-Derlenen binary `bin/` klasörüne çıkacaktır (~8–10 MB tek bir dosya, harici DLL/kütüphane gerektirmez).
+Derlenen tek dosya `bin\gpm.exe` konumunda oluşur (harici DLL gerektirmez).
 
 ---
 
 ## 💻 Kullanım
 
-### 1. İnteraktif Terminal Arayüzü (TUI) Modu
-
-Hiçbir parametre vermeden çalıştırıldığında görsel TUI ekranı açılır:
+### 1. İnteraktif Terminal Arayüzü (TUI)
 ```powershell
-./bin/gpm.exe
+.\bin\gpm.exe
 ```
 
 | Tuş | İşlev |
@@ -90,39 +77,31 @@ Hiçbir parametre vermeden çalıştırıldığında görsel TUI ekranı açıl�
 | `l` | Uzak depodan son değişiklikleri çek (`git pull --rebase`) |
 | `m` / `y` | GitHub'da olup yerelde eksik olan depoları seçip klonla |
 | `c` | Seçili projeyi GitHub'da oluştur, bağla ve ilk push'u yap |
-| `g` | Algılanan `.env` / hassas dosyaları `.gitignore`'a ekleyip korumaya al |
+| `g` | Algılanan `.env` / hassas dosyaları `.gitignore`'a ekle |
 | `i` | Git deposu olmayan klasörde `git init` yapıp `main` dalını kur |
 | `s` / `r` | Klasörü ve depoları yeniden tara |
 | `d` | Taranacak ana klasör yolunu değiştir |
 | `t` | GitHub Personal Access Token (PAT) gir veya güncelle |
 | `q` / `Ctrl+C` | Çıkış yap |
 
----
-
-### 2. Komut Satırı (Headless / CLI) Modu
-
-Script'lerinizde ve terminal iş akışlarınızda arayüzsüz kullanabilirsiniz:
-
+### 2. Komut Satırı (CLI) Modu
 ```powershell
 # Bir dizindeki tüm projelerin Git ve güvenlik durumunu listele
-./bin/gpm.exe --scan --dir "C:\Users\Samet\Desktop\Projects"
+.\bin\gpm.exe --scan --dir "C:\Users\Samet\Documents\Projeler"
 
 # Belirli bir projeyi tek komutla add + commit + push yap
-./bin/gpm.exe --push "C:\Users\Samet\Desktop\Projects\my-app" -m "feat: new release"
+.\bin\gpm.exe --push "C:\Users\Samet\Documents\Projeler\my-app" -m "feat: new release"
 
 # GitHub hesabında olup hedef klasörde eksik olan tüm depoları klonla
-./bin/gpm.exe --clone-missing --dir "C:\Users\Samet\Desktop\Projects"
+.\bin\gpm.exe --clone-missing --dir "C:\Users\Samet\Documents\Projeler"
 
 # Versiyon bilgisi
-./bin/gpm.exe --version
+.\bin\gpm.exe --version
 ```
 
 ---
 
-## 🧪 Testleri Çalıştırma
-
-Tüm Go birim testlerini race detector ile çalıştırmak için:
-
-```bash
+## 🧪 Testler
+```powershell
 go test -v -race ./...
 ```

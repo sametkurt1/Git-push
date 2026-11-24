@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/samet/github-push-manager/pkg/config"
 	"github.com/samet/github-push-manager/pkg/git"
 	"github.com/samet/github-push-manager/pkg/github"
@@ -19,23 +18,360 @@ import (
 	"github.com/samet/github-push-manager/pkg/scanner"
 )
 
-// UI Color Palette & Lipgloss Styles (pre-allocated to avoid per-frame allocations).
+// ansiStyle is a minimal Windows-VT100 style and rounded-box renderer (replaces lipgloss/termenv).
+type ansiStyle struct {
+	fg          string
+	bg          string
+	bold        bool
+	reverse     bool
+	padH        int
+	width       int
+	border      bool
+	borderColor string
+}
+
+func (s ansiStyle) Width(w int) ansiStyle {
+	s.width = w
+	return s
+}
+
+func (s ansiStyle) sgrPrefix() string {
+	var codes []string
+	if s.bold {
+		codes = append(codes, "1")
+	}
+	if s.reverse {
+		codes = append(codes, "7")
+	}
+	if s.fg != "" {
+		codes = append(codes, colorANSI(s.fg, false))
+	}
+	if s.bg != "" {
+		codes = append(codes, colorANSI(s.bg, true))
+	}
+	if len(codes) == 0 {
+		return ""
+	}
+	return "\x1b[" + strings.Join(codes, ";") + "m"
+}
+
+func colorANSI(c string, bg bool) string {
+	base := "38"
+	if bg {
+		base = "48"
+	}
+	if strings.HasPrefix(c, "#") && len(c) == 7 {
+		r, err1 := strconv.ParseUint(c[1:3], 16, 8)
+		g, err2 := strconv.ParseUint(c[3:5], 16, 8)
+		b, err3 := strconv.ParseUint(c[5:7], 16, 8)
+		if err1 == nil && err2 == nil && err3 == nil {
+			return fmt.Sprintf("%s;2;%d;%d;%d", base, r, g, b)
+		}
+	}
+	return fmt.Sprintf("%s;5;%s", base, c)
+}
+
+func (s ansiStyle) Render(text string) string {
+	if s.border {
+		return s.renderBox(text)
+	}
+
+	prefix := s.sgrPrefix()
+	pad := strings.Repeat(" ", s.padH)
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		content := pad + line + pad
+		if s.width > 0 {
+			content = padRight(content, s.width)
+		}
+		if prefix != "" {
+			if s.bg != "" && strings.Contains(content, "\x1b[0m") {
+				content = strings.ReplaceAll(content, "\x1b[0m", "\x1b[0m"+prefix)
+			}
+			lines[i] = prefix + content + "\x1b[0m"
+		} else {
+			lines[i] = content
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (s ansiStyle) renderBox(text string) string {
+	rawLines := strings.Split(text, "\n")
+	innerWidth := 0
+	for _, l := range rawLines {
+		if w := visualWidth(l); w > innerWidth {
+			innerWidth = w
+		}
+	}
+	if s.width > 0 {
+		targetInner := s.width - 2 - 2*s.padH
+		if targetInner > 0 {
+			innerWidth = targetInner
+		}
+	}
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+
+	bPre, bPost := "", ""
+	if s.borderColor != "" {
+		bPre = "\x1b[" + colorANSI(s.borderColor, false) + "m"
+		bPost = "\x1b[0m"
+	}
+
+	totalInner := innerWidth + 2*s.padH
+	hBar := strings.Repeat("─", totalInner)
+	pad := strings.Repeat(" ", s.padH)
+
+	var sb strings.Builder
+	sb.WriteString(bPre + "╭" + hBar + "╮" + bPost + "\n")
+	for _, line := range rawLines {
+		clipped := clipVisual(line, innerWidth)
+		sb.WriteString(bPre + "│" + bPost + pad + padRight(clipped, innerWidth) + pad + bPre + "│" + bPost + "\n")
+	}
+	sb.WriteString(bPre + "╰" + hBar + "╯" + bPost)
+	return sb.String()
+}
+
+func joinHorizontal(left, gap, right string) string {
+	leftLines := strings.Split(left, "\n")
+	rightLines := strings.Split(right, "\n")
+
+	leftWidth := 0
+	for _, l := range leftLines {
+		if w := visualWidth(l); w > leftWidth {
+			leftWidth = w
+		}
+	}
+
+	total := maxInt(len(leftLines), len(rightLines))
+	out := make([]string, total)
+	for i := 0; i < total; i++ {
+		l := ""
+		if i < len(leftLines) {
+			l = leftLines[i]
+		}
+		r := ""
+		if i < len(rightLines) {
+			r = rightLines[i]
+		}
+		out[i] = padRight(l, leftWidth) + gap + r
+	}
+	return strings.Join(out, "\n")
+}
+
+func visualWidth(s string) int {
+	w := 0
+	inEsc := false
+	for _, r := range s {
+		if inEsc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			inEsc = true
+			continue
+		}
+		w += runeDisplayWidth(r)
+	}
+	return w
+}
+
+func clipVisual(s string, maxW int) string {
+	if maxW <= 0 || visualWidth(s) <= maxW {
+		return s
+	}
+	var sb strings.Builder
+	w := 0
+	inEsc := false
+	hasEsc := false
+	for _, r := range s {
+		if inEsc {
+			sb.WriteRune(r)
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			inEsc = true
+			hasEsc = true
+			sb.WriteRune(r)
+			continue
+		}
+		rw := runeDisplayWidth(r)
+		if w+rw > maxW {
+			break
+		}
+		sb.WriteRune(r)
+		w += rw
+	}
+	if hasEsc {
+		sb.WriteString("\x1b[0m")
+	}
+	return sb.String()
+}
+
+func runeDisplayWidth(r rune) int {
+	if r == 0 || r == 0x200D || r == 0xFE0E || r == 0xFE0F || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+		return 0
+	}
+	if r >= 0x1F300 && r <= 0x1FAFF || r == 0x274C || (r >= 0x1100 && r <= 0x115F) ||
+		(r >= 0x2E80 && r <= 0xA4CF) || (r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) || (r >= 0xFF00 && r <= 0xFF60) {
+		return 2
+	}
+	return 1
+}
+
+// UI Color Palette & Styles
 var (
-	subtleStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	titleStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#7D56F4")).Padding(0, 1)
-	projectTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA"))
-	badgeStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#5A4FCF")).Padding(0, 1)
-	selectedStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00FFAA")).Background(lipgloss.Color("#20223A"))
-	normalStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0"))
-	warnStyle         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555")).Background(lipgloss.Color("#3A1515")).Padding(0, 1)
-	dangerTextStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF5555"))
-	changedStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("#F1FA8C"))
-	behindStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFB86C"))
-	successStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#50FA7B"))
-	infoStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("#8BE9FD"))
-	boxBorder         = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#44475A")).Padding(0, 1)
-	activeBox         = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("#7D56F4")).Padding(0, 1)
+	subtleStyle       = ansiStyle{fg: "241"}
+	titleStyle        = ansiStyle{fg: "#7D56F4", bold: true, padH: 1}
+	projectTitleStyle = ansiStyle{fg: "#00FFAA", bold: true}
+	badgeStyle        = ansiStyle{fg: "#FFFFFF", bg: "#5A4FCF", bold: true, padH: 1}
+	selectedStyle     = ansiStyle{fg: "#00FFAA", bg: "#20223A", bold: true}
+	normalStyle       = ansiStyle{fg: "#E0E0E0"}
+	warnStyle         = ansiStyle{fg: "#FF5555", bg: "#3A1515", bold: true, padH: 1}
+	dangerTextStyle   = ansiStyle{fg: "#FF5555", bold: true}
+	changedStyle      = ansiStyle{fg: "#F1FA8C"}
+	behindStyle       = ansiStyle{fg: "#FFB86C"}
+	successStyle      = ansiStyle{fg: "#50FA7B", bold: true}
+	infoStyle         = ansiStyle{fg: "#8BE9FD"}
+	cursorStyle       = ansiStyle{reverse: true}
+	boxBorder         = ansiStyle{border: true, borderColor: "#44475A", padH: 1}
+	activeBox         = ansiStyle{border: true, borderColor: "#7D56F4", padH: 1}
+
+	spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 )
+
+type tuiSpinner struct{ frame int }
+type spinnerTickMsg struct{}
+
+func (s tuiSpinner) Tick() tea.Cmd {
+	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return spinnerTickMsg{} })
+}
+
+func (s *tuiSpinner) Next()       { s.frame = (s.frame + 1) % len(spinnerFrames) }
+func (s tuiSpinner) View() string { return projectTitleStyle.Render(spinnerFrames[s.frame]) }
+
+// tuiInput is a lightweight UTF-8 text input with password masking and horizontal scrolling.
+type tuiInput struct {
+	runes       []rune
+	cursor      int
+	placeholder string
+	width       int
+	password    bool
+}
+
+func (t *tuiInput) Value() string { return string(t.runes) }
+
+func (t *tuiInput) SetValue(s string) {
+	t.runes = []rune(s)
+	t.cursor = len(t.runes)
+}
+
+func (t *tuiInput) Configure(placeholder, value string, password bool, width int) {
+	t.placeholder = placeholder
+	t.runes = []rune(value)
+	t.cursor = len(t.runes)
+	t.password = password
+	t.width = width
+}
+
+func (t *tuiInput) Update(msg tea.KeyMsg) {
+	switch msg.Type {
+	case tea.KeyBackspace:
+		if t.cursor > 0 {
+			t.runes = append(t.runes[:t.cursor-1], t.runes[t.cursor:]...)
+			t.cursor--
+		}
+	case tea.KeyDelete:
+		if t.cursor < len(t.runes) {
+			t.runes = append(t.runes[:t.cursor], t.runes[t.cursor+1:]...)
+		}
+	case tea.KeyLeft:
+		if t.cursor > 0 {
+			t.cursor--
+		}
+	case tea.KeyRight:
+		if t.cursor < len(t.runes) {
+			t.cursor++
+		}
+	case tea.KeyHome, tea.KeyCtrlA:
+		t.cursor = 0
+	case tea.KeyEnd, tea.KeyCtrlE:
+		t.cursor = len(t.runes)
+	case tea.KeyCtrlU:
+		t.runes = t.runes[t.cursor:]
+		t.cursor = 0
+	case tea.KeySpace:
+		t.insertRunes([]rune{' '})
+	case tea.KeyRunes:
+		t.insertRunes(msg.Runes)
+	}
+}
+
+func (t *tuiInput) insertRunes(in []rune) {
+	clean := make([]rune, 0, len(in))
+	for _, r := range in {
+		if r != '\r' && r != '\n' {
+			clean = append(clean, r)
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	next := make([]rune, 0, len(t.runes)+len(clean))
+	next = append(next, t.runes[:t.cursor]...)
+	next = append(next, clean...)
+	next = append(next, t.runes[t.cursor:]...)
+	t.runes = next
+	t.cursor += len(clean)
+}
+
+func (t tuiInput) View() string {
+	if len(t.runes) == 0 {
+		return "> " + cursorStyle.Render(" ") + subtleStyle.Render(t.placeholder)
+	}
+
+	display := make([]rune, len(t.runes))
+	if t.password {
+		for i := range display {
+			display[i] = '•'
+		}
+	} else {
+		copy(display, t.runes)
+	}
+
+	viewWidth := t.width
+	if viewWidth < 20 {
+		viewWidth = 50
+	}
+
+	start := 0
+	if t.cursor >= viewWidth {
+		start = t.cursor - viewWidth + 1
+	}
+	end := minInt(len(display), start+viewWidth)
+
+	var sb strings.Builder
+	sb.WriteString("> ")
+	for i := start; i < end; i++ {
+		if i == t.cursor {
+			sb.WriteString(cursorStyle.Render(string(display[i])))
+		} else {
+			sb.WriteRune(display[i])
+		}
+	}
+	if t.cursor >= len(display) {
+		sb.WriteString(cursorStyle.Render(" "))
+	}
+	return sb.String()
+}
 
 type stateMode int
 
@@ -94,8 +430,8 @@ type Model struct {
 	mode                stateMode
 	isScanning          bool
 
-	textInput   textinput.Model
-	spinner     spinner.Model
+	textInput   tuiInput
+	spinner     tuiSpinner
 	statusText  string
 	currentUser *models.GitHubUser
 
@@ -126,13 +462,6 @@ func NewModel(
 	configMgr *config.Manager,
 	initialDir string,
 ) Model {
-	ti := textinput.New()
-	ti.Focus()
-
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
-	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#00FFAA"))
-
 	settings := configMgr.GetSettings()
 	dir := strings.TrimSpace(initialDir)
 	if dir == "" && strings.TrimSpace(settings.LastScannedDir) != "" {
@@ -141,11 +470,7 @@ func NewModel(
 		}
 	}
 	if dir == "" {
-		if absDir, err := filepath.Abs("."); err == nil {
-			dir = absDir
-		} else {
-			dir = "."
-		}
+		dir = "."
 	}
 	if absDir, err := filepath.Abs(dir); err == nil {
 		dir = absDir
@@ -158,8 +483,7 @@ func NewModel(
 		configMgr:           configMgr,
 		scanner:             scanner.NewScanner(gitService, githubClient),
 		mode:                modeNormal,
-		textInput:           ti,
-		spinner:             sp,
+		textInput:           tuiInput{width: 50},
 		currentDir:          dir,
 		token:               settings.GitHubToken,
 		autoScanOnStartup:   settings.AutoScanOnStartup,
@@ -169,10 +493,10 @@ func NewModel(
 	}
 }
 
-// Init starts the spinner and triggers startup verification/scan through Update.
+// Init triggers startup verification/scan through Update.
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
-		m.spinner.Tick,
+		m.spinner.Tick(),
 		func() tea.Msg { return startupMsg{} },
 	)
 }
@@ -187,8 +511,7 @@ func (m Model) verifyTokenCmd(token string) tea.Cmd {
 }
 
 func (m Model) scanProjectsCmd(dir string, refreshRemote, preserveStatus bool) tea.Cmd {
-	user := m.currentUser
-	token := m.token
+	user, token := m.currentUser, m.token
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -199,20 +522,18 @@ func (m Model) scanProjectsCmd(dir string, refreshRemote, preserveStatus bool) t
 
 // Update processes Bubble Tea events and key presses.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch msg := msg.(type) {
 	case startupMsg:
 		if strings.TrimSpace(m.token) != "" {
 			m.mode = modeActionBusy
 			m.statusText = "Verifying GitHub token..."
-			return m, m.verifyTokenCmd(m.token)
+			return m, tea.Batch(m.spinner.Tick(), m.verifyTokenCmd(m.token))
 		}
 		if m.autoScanOnStartup && m.currentDir != "" {
 			m.mode = modeActionBusy
 			m.isScanning = true
 			m.statusText = "Scanning directory: " + m.currentDir
-			return m, m.scanProjectsCmd(m.currentDir, true, false)
+			return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, true, false))
 		}
 		return m, nil
 
@@ -224,9 +545,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncInputWidth()
 		return m, nil
 
-	case spinner.TickMsg:
-		m.spinner, cmd = m.spinner.Update(msg)
-		return m, cmd
+	case spinnerTickMsg:
+		if m.mode == modeActionBusy || m.isScanning {
+			m.spinner.Next()
+			return m, m.spinner.Tick()
+		}
+		return m, nil
 
 	case tokenVerifiedMsg:
 		shouldScan := m.autoScanOnStartup || m.pendingPostTokenScan
@@ -245,11 +569,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Trigger automatic scan only if configured and not inside another modal or active clone.
 		if shouldScan && (m.mode == modeNormal || (m.mode == modeActionBusy && !m.isCloningSync)) {
 			m.isScanning = true
 			m.mode = modeActionBusy
-			return m, m.scanProjectsCmd(m.currentDir, true, msg.err != nil)
+			return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, true, msg.err != nil))
 		}
 		if m.mode == modeActionBusy && !m.isCloningSync {
 			m.mode = modeNormal
@@ -298,12 +621,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusText = warnStyle.Render("✖ " + msg.message)
 		}
 		m.isScanning = true
-		return m, m.scanProjectsCmd(m.currentDir, msg.refreshRemote, true)
+		return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, msg.refreshRemote, true))
 
 	case cloneStreamMsg:
 		if msg.message != "" {
-			timestamp := time.Now().Format("15:04:05")
-			var symbol string
+			symbol := "•"
 			switch msg.status {
 			case "success":
 				symbol = "✔"
@@ -311,11 +633,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				symbol = "✖"
 			case "started":
 				symbol = "▸"
-			default:
-				symbol = "•"
 			}
-			logLine := fmt.Sprintf("[%s] %s %s", timestamp, symbol, msg.message)
-			m.syncLogs = append(m.syncLogs, logLine)
+			m.syncLogs = append(m.syncLogs, fmt.Sprintf("[%s] %s %s", time.Now().Format("15:04:05"), symbol, msg.message))
 			if len(m.syncLogs) > 100 {
 				m.syncLogs = m.syncLogs[len(m.syncLogs)-100:]
 			}
@@ -333,9 +652,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusText = successStyle.Render("✔ " + msg.summary)
 			}
 			m.isScanning = true
-			return m, m.scanProjectsCmd(m.currentDir, false, true)
+			return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, false, true))
 		}
-
 		return m, waitForCloneStream(m.cloneStreamChan)
 
 	case missingReposFoundMsg:
@@ -366,8 +684,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch m.mode {
 	case modeInputCommit:
 		switch msg.Type {
@@ -384,15 +700,14 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.mode = modeActionBusy
 			m.statusText = "Pushing to GitHub..."
-			return m, m.executePushCmd(selectedProject, commitMsg)
-
+			return m, tea.Batch(m.spinner.Tick(), m.executePushCmd(selectedProject, commitMsg))
 		case tea.KeyEsc:
 			m.mode = modeNormal
 			m.statusText = "Push cancelled."
 			return m, nil
 		}
-		m.textInput, cmd = m.textInput.Update(msg)
-		return m, cmd
+		m.textInput.Update(msg)
+		return m, nil
 
 	case modeInputToken:
 		switch msg.Type {
@@ -416,14 +731,13 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeActionBusy
 			m.pendingPostTokenScan = true
 			m.statusText = "Token updated. Verifying with GitHub..."
-			return m, m.verifyTokenCmd(tok)
-
+			return m, tea.Batch(m.spinner.Tick(), m.verifyTokenCmd(tok))
 		case tea.KeyEsc:
 			m.mode = modeNormal
 			return m, nil
 		}
-		m.textInput, cmd = m.textInput.Update(msg)
-		return m, cmd
+		m.textInput.Update(msg)
+		return m, nil
 
 	case modeInputDir:
 		switch msg.Type {
@@ -455,14 +769,13 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.mode = modeActionBusy
 			m.isScanning = true
-			return m, m.scanProjectsCmd(cleanDir, true, false)
-
+			return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(cleanDir, true, false))
 		case tea.KeyEsc:
 			m.mode = modeNormal
 			return m, nil
 		}
-		m.textInput, cmd = m.textInput.Update(msg)
-		return m, cmd
+		m.textInput.Update(msg)
+		return m, nil
 
 	case modeSelectMissingRepos:
 		return m.handleMissingSelectorKey(msg)
@@ -488,69 +801,48 @@ func (m Model) handleMissingSelectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cloneCancel()
 		}
 		return m, tea.Quit
-
 	case "esc", "q":
 		m.mode = modeNormal
 		m.missingRepos = nil
 		m.selectedMissing = make(map[int]bool)
 		m.statusText = "Clone cancelled. No repositories were downloaded."
-		return m, nil
-
 	case "up", "k":
 		if m.missingCursorIndex > 0 {
 			m.missingCursorIndex--
 			m.ensureMissingVisible()
 		}
-		return m, nil
-
 	case "down", "j":
 		if m.missingCursorIndex < len(m.missingRepos)-1 {
 			m.missingCursorIndex++
 			m.ensureMissingVisible()
 		}
-		return m, nil
-
 	case "pgup":
 		m.missingCursorIndex = maxInt(0, m.missingCursorIndex-m.getMissingVisibleCount())
 		m.ensureMissingVisible()
-		return m, nil
-
 	case "pgdown":
 		if len(m.missingRepos) > 0 {
 			m.missingCursorIndex = minInt(len(m.missingRepos)-1, m.missingCursorIndex+m.getMissingVisibleCount())
 			m.ensureMissingVisible()
 		}
-		return m, nil
-
 	case "home", "g":
 		m.missingCursorIndex = 0
 		m.missingScrollOffset = 0
-		return m, nil
-
 	case "end", "G":
 		if len(m.missingRepos) > 0 {
 			m.missingCursorIndex = len(m.missingRepos) - 1
 			m.ensureMissingVisible()
 		}
-		return m, nil
-
 	case " ", "x":
 		if len(m.missingRepos) > 0 {
 			m.selectedMissing[m.missingCursorIndex] = !m.selectedMissing[m.missingCursorIndex]
-			countSel := m.countSelectedMissing()
-			m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", countSel, len(m.missingRepos))
+			m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", m.countSelectedMissing(), len(m.missingRepos))
 		}
-		return m, nil
-
 	case "a":
 		allSelected := len(m.missingRepos) > 0 && m.countSelectedMissing() == len(m.missingRepos)
 		for i := range m.missingRepos {
 			m.selectedMissing[i] = !allSelected
 		}
-		countSel := m.countSelectedMissing()
-		m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", countSel, len(m.missingRepos))
-		return m, nil
-
+		m.statusText = fmt.Sprintf("Selected %d of %d repositories. [Enter] Clone, [Esc] Cancel", m.countSelectedMissing(), len(m.missingRepos))
 	case "enter":
 		var toClone []models.RemoteRepo
 		for i, r := range m.missingRepos {
@@ -575,7 +867,7 @@ func (m Model) handleMissingSelectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		ch := make(chan cloneStreamMsg, 128)
 		m.cloneStreamChan = ch
 		go m.runCloneSelectedWorker(ctx, cancel, ch, toClone)
-		return m, waitForCloneStream(ch)
+		return m, tea.Batch(m.spinner.Tick(), waitForCloneStream(ch))
 	}
 	return m, nil
 }
@@ -587,13 +879,10 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cloneCancel()
 		}
 		return m, tea.Quit
-
 	case "esc":
 		if m.showSyncLogs && !m.isCloningSync {
 			m.showSyncLogs = false
 		}
-		return m, nil
-
 	case "up", "k":
 		if m.showSyncLogs && !m.isCloningSync {
 			m.showSyncLogs = false
@@ -602,7 +891,6 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectedIndex--
 			m.ensureProjectVisible()
 		}
-
 	case "down", "j":
 		if m.showSyncLogs && !m.isCloningSync {
 			m.showSyncLogs = false
@@ -611,29 +899,24 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectedIndex++
 			m.ensureProjectVisible()
 		}
-
 	case "pgup":
 		if len(m.projects) > 0 {
 			m.selectedIndex = maxInt(0, m.selectedIndex-m.getProjectVisibleCount())
 			m.ensureProjectVisible()
 		}
-
 	case "pgdown":
 		if len(m.projects) > 0 {
 			m.selectedIndex = minInt(len(m.projects)-1, m.selectedIndex+m.getProjectVisibleCount())
 			m.ensureProjectVisible()
 		}
-
 	case "home":
 		m.selectedIndex = 0
 		m.projectScrollOffset = 0
-
 	case "end", "G":
 		if len(m.projects) > 0 {
 			m.selectedIndex = len(m.projects) - 1
 			m.ensureProjectVisible()
 		}
-
 	case "m", "y":
 		if strings.TrimSpace(m.token) == "" {
 			m.statusText = warnStyle.Render("GitHub Personal Access Token required to clone missing repos. Press 't' to enter token.")
@@ -644,15 +927,13 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeActionBusy
 		m.statusText = "Checking GitHub for missing repositories..."
-		return m, m.fetchMissingReposCmd()
-
+		return m, tea.Batch(m.spinner.Tick(), m.fetchMissingReposCmd())
 	case "s", "r":
 		m.mode = modeActionBusy
 		m.isScanning = true
 		m.statusText = "Rescanning repositories (live GitHub check)..."
 		m.githubClient.ClearCache()
-		return m, m.scanProjectsCmd(m.currentDir, true, false)
-
+		return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, true, false))
 	case "c":
 		proj := m.getSelectedProject()
 		if proj == nil {
@@ -664,8 +945,7 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeActionBusy
 		m.statusText = fmt.Sprintf("Creating '%s' on GitHub and pushing...", proj.GitHubRepo)
-		return m, m.executeCreateRepoCmd(proj)
-
+		return m, tea.Batch(m.spinner.Tick(), m.executeCreateRepoCmd(proj))
 	case "p":
 		proj := m.getSelectedProject()
 		if proj == nil {
@@ -685,8 +965,6 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeInputCommit
 		m.configureInput(fmt.Sprintf("Enter commit message (default: %s)", m.defaultCommitMessage()), "", false)
-		return m, nil
-
 	case "l":
 		proj := m.getSelectedProject()
 		if proj == nil || !proj.IsGitRepo {
@@ -694,8 +972,7 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeActionBusy
 		m.statusText = "Pulling latest changes from remote..."
-		return m, m.executePullCmd(proj)
-
+		return m, tea.Batch(m.spinner.Tick(), m.executePullCmd(proj))
 	case "g":
 		proj := m.getSelectedProject()
 		if proj == nil {
@@ -707,8 +984,7 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeActionBusy
 		m.statusText = fmt.Sprintf("Protecting %d sensitive file(s) in .gitignore...", len(proj.SensitiveFilesFound))
-		return m, m.executeProtectSecretsCmd(proj)
-
+		return m, tea.Batch(m.spinner.Tick(), m.executeProtectSecretsCmd(proj))
 	case "i":
 		proj := m.getSelectedProject()
 		if proj == nil {
@@ -720,41 +996,27 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeActionBusy
 		m.statusText = "Initializing Git repository..."
-		return m, m.executeInitCmd(proj)
-
+		return m, tea.Batch(m.spinner.Tick(), m.executeInitCmd(proj))
 	case "d":
 		m.mode = modeInputDir
 		m.configureInput("Enter directory path...", m.currentDir, false)
-		return m, nil
-
 	case "t":
 		m.mode = modeInputToken
 		m.configureInput("ghp_... or github_pat_... (empty to clear)", m.token, true)
-		return m, nil
 	}
 	return m, nil
 }
 
 func (m *Model) configureInput(placeholder, value string, password bool) {
-	m.textInput.Reset()
-	if password {
-		m.textInput.EchoMode = textinput.EchoPassword
-		m.textInput.EchoCharacter = '•'
-	} else {
-		m.textInput.EchoMode = textinput.EchoNormal
-	}
-	m.textInput.Placeholder = placeholder
-	m.textInput.SetValue(value)
-	m.textInput.CursorEnd()
 	m.syncInputWidth()
-	m.textInput.Focus()
+	m.textInput.Configure(placeholder, value, password, m.textInput.width)
 }
 
 func (m *Model) syncInputWidth() {
 	if m.width > 12 {
-		m.textInput.Width = minInt(80, m.width-10)
+		m.textInput.width = minInt(80, m.width-10)
 	} else {
-		m.textInput.Width = 50
+		m.textInput.width = 50
 	}
 }
 
@@ -773,17 +1035,19 @@ func (m Model) getSelectedProject() *models.Project {
 	return m.projects[m.selectedIndex]
 }
 
-func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
-	userLogin := ""
+func (m Model) currentLogin() string {
 	if m.currentUser != nil {
-		userLogin = m.currentUser.Login
+		return m.currentUser.Login
 	}
-	token := m.token
+	return ""
+}
+
+func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
+	userLogin, token := m.currentLogin(), m.token
 	return func() tea.Msg {
 		if proj == nil {
 			return actionResultMsg{success: false, message: "No project selected."}
 		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
@@ -793,31 +1057,22 @@ func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
 				message: fmt.Sprintf("Repository '%s' not found on GitHub. Press 'c' to create it on GitHub and push.", proj.GitHubRepo),
 			}
 		}
-
 		if err := m.gitService.StageCommitAndPush(ctx, proj.Path, "origin", commitMsg, token, userLogin, nil); err != nil {
 			m.configMgr.LogActivity("push", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err)}
 		}
-
 		m.configMgr.LogActivity("push", proj.Path, proj.Name, "success", commitMsg)
 		return actionResultMsg{success: true, message: fmt.Sprintf("Pushed '%s' successfully!", proj.Name)}
 	}
 }
 
 func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
-	userLogin := ""
-	if m.currentUser != nil {
-		userLogin = m.currentUser.Login
-	}
-	token := m.token
-	settings := m.configMgr.GetSettings()
-	isPrivate := !strings.EqualFold(settings.DefaultVisibility, "public")
-
+	userLogin, token := m.currentLogin(), m.token
+	isPrivate := !strings.EqualFold(m.configMgr.GetSettings().DefaultVisibility, "public")
 	return func() tea.Msg {
 		if proj == nil {
 			return actionResultMsg{success: false, message: "No project selected."}
 		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
@@ -830,18 +1085,14 @@ func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
 			repoName = m.gitService.SanitizeRepoName(proj.Name)
 		}
 
-		// 1. Create on GitHub
 		repo, err := m.githubClient.CreateRepository(ctx, token, github.CreateRepoRequest{
-			Name:     repoName,
-			Private:  isPrivate,
-			AutoInit: false,
+			Name: repoName, Private: isPrivate, AutoInit: false,
 		})
 		if err != nil {
 			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Failed to create GitHub repo: %v", err)}
 		}
 
-		// 2. Ensure Git initialized
 		if !proj.IsGitRepo {
 			if err := m.gitService.InitRepo(ctx, proj.Path); err != nil {
 				m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
@@ -853,13 +1104,11 @@ func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
 			}
 		}
 
-		// 3. Connect remote URL
 		if err := m.gitService.AddRemote(ctx, proj.Path, "origin", repo.CloneURL); err != nil {
 			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("remote bağlantısı eklenemedi: %v", err), refreshRemote: true}
 		}
 
-		// 4. Stage, commit (if staged), and push to newly created repository
 		if err := m.gitService.StageCommitAndPush(ctx, proj.Path, "origin", "Initial commit via GitHub Push Manager", token, userLogin, nil); err != nil {
 			m.configMgr.LogActivity("create_repo", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Repo created on GitHub, but initial push failed: %v", err), refreshRemote: true}
@@ -876,16 +1125,11 @@ func (m Model) executeCreateRepoCmd(proj *models.Project) tea.Cmd {
 }
 
 func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
-	userLogin := ""
-	if m.currentUser != nil {
-		userLogin = m.currentUser.Login
-	}
-	token := m.token
+	userLogin, token := m.currentLogin(), m.token
 	return func() tea.Msg {
 		if proj == nil {
 			return actionResultMsg{success: false, message: "No project selected."}
 		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
@@ -893,7 +1137,6 @@ func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
 			m.configMgr.LogActivity("pull", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Pull failed: %v", err)}
 		}
-
 		m.configMgr.LogActivity("pull", proj.Path, proj.Name, "success", "Synced with remote")
 		return actionResultMsg{success: true, message: fmt.Sprintf("Pull complete for '%s'", proj.Name)}
 	}
@@ -916,7 +1159,6 @@ func (m Model) executeInitCmd(proj *models.Project) tea.Cmd {
 		if proj == nil {
 			return actionResultMsg{success: false, message: "No project selected."}
 		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
@@ -928,7 +1170,6 @@ func (m Model) executeInitCmd(proj *models.Project) tea.Cmd {
 			m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Git initialized, but .gitignore creation failed: %v", err)}
 		}
-
 		m.configMgr.LogActivity("init_git", proj.Path, proj.Name, "success", "Initialized repository")
 		return actionResultMsg{success: true, message: fmt.Sprintf("Initialized Git in '%s'", proj.Name)}
 	}
@@ -938,7 +1179,6 @@ func (m Model) executeInitCmd(proj *models.Project) tea.Cmd {
 func (m Model) View() string {
 	var sb strings.Builder
 
-	// 1. Header Bar
 	userBadge := subtleStyle.Render("No GitHub account")
 	if m.currentUser != nil {
 		userBadge = badgeStyle.Render("@" + m.currentUser.Login)
@@ -948,30 +1188,24 @@ func (m Model) View() string {
 		portableTag = " " + infoStyle.Render("[PORTABLE]")
 	}
 
-	header := fmt.Sprintf("%s %s%s %s",
-		titleStyle.Render("🚀 GITHUB PUSH MANAGER (Go)"),
+	sb.WriteString(fmt.Sprintf("%s %s%s %s\n\n",
+		titleStyle.Render("🚀 GITHUB PUSH MANAGER"),
 		userBadge,
 		portableTag,
 		subtleStyle.Render("Dir: "+m.currentDir),
-	)
-	sb.WriteString(header + "\n\n")
+	))
 
-	// 2. Main Content: Split Pane or Missing Repositories Selector
 	if m.mode == modeSelectMissingRepos {
-		selectorWidth := maxInt(60, m.width-4)
-		sb.WriteString(m.renderMissingRepoSelector(selectorWidth) + "\n\n")
+		sb.WriteString(m.renderMissingRepoSelector(maxInt(60, m.width-4)) + "\n\n")
 	} else {
 		leftWidth, rightWidth := m.paneWidths()
-		leftPane := m.renderProjectList(leftWidth)
-		rightPane := m.renderProjectDetails(rightWidth)
-		sb.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane) + "\n\n")
+		sb.WriteString(joinHorizontal(m.renderProjectList(leftWidth), "  ", m.renderProjectDetails(rightWidth)) + "\n\n")
 	}
 
-	// 3. Input Modal or Status Bar
 	switch m.mode {
 	case modeInputCommit:
 		projName := "Project"
-		var secretWarn string
+		secretWarn := ""
 		if sel := m.getSelectedProject(); sel != nil {
 			projName = sel.Name
 			if len(sel.SensitiveFilesFound) > 0 {
@@ -979,22 +1213,15 @@ func (m Model) View() string {
 					len(sel.SensitiveFilesFound), strings.Join(sel.SensitiveFilesFound, ", ")))
 			}
 		}
-		sb.WriteString(activeBox.Render(
-			fmt.Sprintf("📝 Commit & Push: %s%s\n%s", projName, secretWarn, m.textInput.View()),
-		) + "\n")
+		sb.WriteString(activeBox.Render(fmt.Sprintf("📝 Commit & Push: %s%s\n%s", projName, secretWarn, m.textInput.View())) + "\n")
 	case modeInputToken:
-		sb.WriteString(activeBox.Render(
-			fmt.Sprintf("🔑 GitHub Personal Access Token:\n%s", m.textInput.View()),
-		) + "\n")
+		sb.WriteString(activeBox.Render(fmt.Sprintf("🔑 GitHub Personal Access Token:\n%s", m.textInput.View())) + "\n")
 	case modeInputDir:
-		sb.WriteString(activeBox.Render(
-			fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View()),
-		) + "\n")
+		sb.WriteString(activeBox.Render(fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View())) + "\n")
 	case modeSelectMissingRepos:
-		countSel := m.countSelectedMissing()
-		statusMsg := fmt.Sprintf("Selected %d of %d repositories. Press [Enter] to clone selected, or [Esc] to cancel.", countSel, len(m.missingRepos))
-		if m.statusText != "" {
-			statusMsg = m.statusText
+		statusMsg := m.statusText
+		if statusMsg == "" {
+			statusMsg = fmt.Sprintf("Selected %d of %d repositories. Press [Enter] to clone selected, or [Esc] to cancel.", m.countSelectedMissing(), len(m.missingRepos))
 		}
 		sb.WriteString(activeBox.Render(statusMsg) + "\n")
 	default:
@@ -1005,26 +1232,20 @@ func (m Model) View() string {
 		sb.WriteString(boxBorder.Render(spinnerView+m.statusText) + "\n")
 	}
 
-	// 4. Keyboard Shortcuts Footer
-	var shortcuts string
 	if m.mode == modeSelectMissingRepos {
-		shortcuts = subtleStyle.Render("[↑/↓] Nav  [Space] Select  [a] Toggle All  [Enter] Clone Selected  [Esc] Cancel")
+		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [Space] Select  [a] Toggle All  [Enter] Clone Selected  [Esc] Cancel"))
 	} else {
-		shortcuts = subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit")
+		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit"))
 	}
-	sb.WriteString(shortcuts)
-
 	return sb.String()
 }
 
 func (m Model) paneWidths() (int, int) {
-	total := m.width
-	if total <= 0 {
+	if m.width <= 0 {
 		return 40, 54
 	}
-	leftWidth := minInt(44, maxInt(28, total*38/100))
-	rightWidth := maxInt(28, total-leftWidth-6)
-	return leftWidth, rightWidth
+	leftWidth := minInt(44, maxInt(28, m.width*38/100))
+	return leftWidth, maxInt(28, m.width-leftWidth-6)
 }
 
 func (m Model) renderProjectList(width int) string {
@@ -1035,26 +1256,23 @@ func (m Model) renderProjectList(width int) string {
 	maxVisible := m.getProjectVisibleCount()
 	scrollOffset := clampScroll(m.selectedIndex, m.projectScrollOffset, maxVisible, len(m.projects))
 	end := minInt(len(m.projects), scrollOffset+maxVisible)
-
-	innerWidth := maxInt(20, width-4)
+	innerWidth := maxInt(18, width-4)
 	nameColWidth := maxInt(12, innerWidth-18)
 
 	lines := make([]string, 0, end-scrollOffset+1)
 	for i := scrollOffset; i < end; i++ {
 		p := m.projects[i]
 		symbol, statusCol := projectSymbolAndStyle(p)
-		nameDisplay := padRight(truncate(p.Name, nameColWidth), nameColWidth)
-		lineText := fmt.Sprintf("%s %s [%s]", symbol, nameDisplay, p.TechStack)
-
+		lineText := fmt.Sprintf("%s %s [%s]", symbol, padRight(truncate(p.Name, nameColWidth), nameColWidth), p.TechStack)
 		if i == m.selectedIndex {
-			lines = append(lines, selectedStyle.Width(width-2).Render(" ▸ "+lineText))
+			lines = append(lines, selectedStyle.Width(innerWidth).Render("▸ "+lineText))
 		} else {
-			lines = append(lines, normalStyle.Width(width-2).Render("   "+statusCol.Render(lineText)))
+			lines = append(lines, normalStyle.Width(innerWidth).Render("  "+statusCol.Render(lineText)))
 		}
 	}
 
 	if len(m.projects) > maxVisible {
-		lines = append(lines, subtleStyle.Render(fmt.Sprintf("   Showing %d-%d of %d", scrollOffset+1, end, len(m.projects))))
+		lines = append(lines, subtleStyle.Render(fmt.Sprintf("  Showing %d-%d of %d", scrollOffset+1, end, len(m.projects))))
 	}
 
 	box := boxBorder
@@ -1064,7 +1282,7 @@ func (m Model) renderProjectList(width int) string {
 	return box.Width(width).Render(strings.Join(lines, "\n"))
 }
 
-func projectSymbolAndStyle(p *models.Project) (string, lipgloss.Style) {
+func projectSymbolAndStyle(p *models.Project) (string, ansiStyle) {
 	switch {
 	case len(p.SensitiveFilesFound) > 0:
 		return "⚠", dangerTextStyle
@@ -1102,24 +1320,17 @@ func (m Model) renderProjectDetails(width int) string {
 	var sb strings.Builder
 	sb.WriteString(projectTitleStyle.Render(proj.Name) + "\n")
 	sb.WriteString(subtleStyle.Render(proj.Path) + "\n\n")
-
-	// Tech & Status Badges
-	sb.WriteString(fmt.Sprintf("Tech: %s  |  Status: %s\n",
-		badgeStyle.Render(string(proj.TechStack)),
-		formatStatus(proj.Status),
-	))
+	sb.WriteString(fmt.Sprintf("Tech: %s  |  Status: %s\n", badgeStyle.Render(string(proj.TechStack)), formatStatus(proj.Status)))
 
 	if proj.Error != "" {
 		sb.WriteString(warnStyle.Render("Error: "+proj.Error) + "\n")
 	}
 
-	// Branch & Remote info
 	branchName := proj.GitBranch
 	if branchName == "" {
 		branchName = "(none/detached)"
 	}
-	sb.WriteString(fmt.Sprintf("Branch: %s   Ahead: %d   Behind: %d\n",
-		infoStyle.Render(branchName), proj.AheadCount, proj.BehindCount))
+	sb.WriteString(fmt.Sprintf("Branch: %s   Ahead: %d   Behind: %d\n", infoStyle.Render(branchName), proj.AheadCount, proj.BehindCount))
 
 	if proj.RemoteURL != "" {
 		sb.WriteString(fmt.Sprintf("Remote: %s\n", subtleStyle.Render(proj.RemoteURL)))
@@ -1127,7 +1338,6 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString(warnStyle.Render("No remote connected") + "\n")
 	}
 
-	// Live GitHub Verification Status
 	switch {
 	case proj.GitHubExists != nil && !*proj.GitHubExists:
 		sb.WriteString(warnStyle.Render("GitHub: ❌ REPOSITORY NOT FOUND ON GITHUB (Deleted or not created)") + "\n")
@@ -1144,7 +1354,6 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString(subtleStyle.Render("GitHub: ❓ Status unverified (Press 's' to refresh check)") + "\n")
 	}
 
-	// Sensitive Files Shield Alert
 	if len(proj.SensitiveFilesFound) > 0 {
 		sb.WriteString("\n" + warnStyle.Render(fmt.Sprintf("🛡 SECRET LEAK ALERT: %d sensitive file(s) unignored!", len(proj.SensitiveFilesFound))) + "\n")
 		for _, sf := range proj.SensitiveFilesFound {
@@ -1153,7 +1362,6 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString(subtleStyle.Render("Press 'g' to safely append these files to .gitignore.") + "\n")
 	}
 
-	// Oversized Files Alert (>100MB GitHub Limit)
 	if len(proj.OversizedFiles) > 0 {
 		sb.WriteString("\n" + warnStyle.Render(fmt.Sprintf("⚠ OVERSIZED FILES (>100MB): %d file(s)", len(proj.OversizedFiles))) + "\n")
 		for i, f := range proj.OversizedFiles {
@@ -1165,7 +1373,6 @@ func (m Model) renderProjectDetails(width int) string {
 		}
 	}
 
-	// Changes list
 	if len(proj.ChangedFiles) > 0 {
 		sb.WriteString(fmt.Sprintf("\nUncommitted Changes (%d):\n", len(proj.ChangedFiles)))
 		for i, f := range proj.ChangedFiles {
@@ -1183,7 +1390,6 @@ func (m Model) renderProjectDetails(width int) string {
 		sb.WriteString("\n" + successStyle.Render("Working tree clean.") + "\n")
 	}
 
-	// Last Commit
 	if proj.LastCommit != nil {
 		sb.WriteString("\nLast Commit:\n")
 		sb.WriteString(fmt.Sprintf("  %s - %s (%s)\n",
@@ -1222,8 +1428,7 @@ func formatStatus(st models.ProjectStatus) string {
 }
 
 func (m Model) fetchMissingReposCmd() tea.Cmd {
-	dir := m.currentDir
-	token := m.token
+	dir, token := m.currentDir, m.token
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -1253,11 +1458,10 @@ func (m Model) getMissingVisibleCount() int {
 	if m.height <= 0 {
 		return 8
 	}
-	maxVisible := m.height - 15
-	if maxVisible < 5 {
-		return 8
+	if maxVisible := m.height - 15; maxVisible >= 5 {
+		return maxVisible
 	}
-	return maxVisible
+	return 8
 }
 
 func (m *Model) ensureProjectVisible() {
@@ -1277,14 +1481,10 @@ func clampScroll(cursor, offset, maxVisible, total int) int {
 	} else if cursor >= offset+maxVisible {
 		offset = cursor - maxVisible + 1
 	}
-	maxOffset := maxInt(0, total-maxVisible)
-	if offset > maxOffset {
+	if maxOffset := maxInt(0, total-maxVisible); offset > maxOffset {
 		offset = maxOffset
 	}
-	if offset < 0 {
-		offset = 0
-	}
-	return offset
+	return maxInt(0, offset)
 }
 
 func truncate(s string, maxLen int) string {
@@ -1302,11 +1502,10 @@ func truncate(s string, maxLen int) string {
 }
 
 func padRight(s string, width int) string {
-	w := lipgloss.Width(s)
-	if w >= width {
-		return s
+	if w := visualWidth(s); w < width {
+		return s + strings.Repeat(" ", width-w)
 	}
-	return s + strings.Repeat(" ", width-w)
+	return s
 }
 
 func maxInt(a, b int) int {
@@ -1340,8 +1539,7 @@ func (m Model) renderSyncLogs(width int) string {
 	if len(m.syncLogs) == 0 {
 		sb.WriteString(subtleStyle.Render("No sync activity yet. Press 'm' to clone missing repos from GitHub.") + "\n")
 	} else {
-		const maxLines = 14
-		start := maxInt(0, len(m.syncLogs)-maxLines)
+		start := maxInt(0, len(m.syncLogs)-14)
 		for _, line := range m.syncLogs[start:] {
 			var styledLine string
 			switch {
@@ -1370,13 +1568,8 @@ func (m Model) renderSyncLogs(width int) string {
 func (m Model) renderMissingRepoSelector(width int) string {
 	var sb strings.Builder
 	sb.WriteString(titleStyle.Render("📥 SELECT REPOSITORIES TO CLONE (Remote GitHub Repos)") + "\n")
-
-	infoLine := fmt.Sprintf("Target: %s  |  Missing Repos: %d  |  Selected: %d",
-		subtleStyle.Render(m.currentDir),
-		len(m.missingRepos),
-		m.countSelectedMissing(),
-	)
-	sb.WriteString(infoLine + "\n")
+	sb.WriteString(fmt.Sprintf("Target: %s  |  Missing Repos: %d  |  Selected: %d\n",
+		subtleStyle.Render(m.currentDir), len(m.missingRepos), m.countSelectedMissing()))
 	sb.WriteString(subtleStyle.Render("Select repositories to clone. Use [Space] to toggle, [a] to select all, [Enter] to clone.") + "\n\n")
 
 	if len(m.missingRepos) == 0 {
@@ -1387,28 +1580,23 @@ func (m Model) renderMissingRepoSelector(width int) string {
 	maxVisible := m.getMissingVisibleCount()
 	scrollOffset := clampScroll(m.missingCursorIndex, m.missingScrollOffset, maxVisible, len(m.missingRepos))
 	end := minInt(len(m.missingRepos), scrollOffset+maxVisible)
-
 	urlMaxLen := maxInt(15, width-48)
+	rowWidth := maxInt(20, width-4)
 
 	for i := scrollOffset; i < end; i++ {
 		r := m.missingRepos[i]
 
-		checkSymbol := "[ ]"
-		checkCol := subtleStyle
+		checkSymbol, checkCol := "[ ]", subtleStyle
 		if m.selectedMissing[i] {
-			checkSymbol = "[✔]"
-			checkCol = successStyle
+			checkSymbol, checkCol = "[✔]", successStyle
 		}
-
-		visibility := padRight("Public", 7)
-		visCol := subtleStyle
+		visibility, visCol := padRight("Public", 7), subtleStyle
 		if r.Private {
-			visibility = padRight("Private", 7)
-			visCol = dangerTextStyle
+			visibility, visCol = padRight("Private", 7), dangerTextStyle
 		}
 
-		cursor := "  "
 		isCursor := i == m.missingCursorIndex
+		cursor := "  "
 		if isCursor {
 			cursor = "▸ "
 		}
@@ -1420,8 +1608,6 @@ func (m Model) renderMissingRepoSelector(width int) string {
 			visCol.Render(visibility),
 			subtleStyle.Render(truncate(r.CloneURL, urlMaxLen)),
 		)
-
-		rowWidth := maxInt(20, width-4)
 		if isCursor {
 			sb.WriteString(selectedStyle.Width(rowWidth).Render(line) + "\n")
 		} else {
@@ -1430,11 +1616,9 @@ func (m Model) renderMissingRepoSelector(width int) string {
 	}
 
 	if len(m.missingRepos) > maxVisible {
-		scrollText := fmt.Sprintf("  --- Showing %d-%d of %d repositories (use [↑/↓] or [j/k] to scroll) ---",
-			scrollOffset+1, end, len(m.missingRepos))
-		sb.WriteString(subtleStyle.Render(scrollText) + "\n")
+		sb.WriteString(subtleStyle.Render(fmt.Sprintf("  --- Showing %d-%d of %d repositories (use [↑/↓] or [j/k] to scroll) ---",
+			scrollOffset+1, end, len(m.missingRepos))) + "\n")
 	}
-
 	return activeBox.Width(width).Render(sb.String())
 }
 
@@ -1468,47 +1652,24 @@ func (m Model) executeCloneRepos(ctx context.Context, ch chan<- cloneStreamMsg, 
 	}
 
 	if len(repos) == 0 {
-		send(cloneStreamMsg{
-			status:  "info",
-			message: "No repositories selected to clone.",
-			done:    true,
-			summary: "No repositories cloned (0 selected)",
-		})
+		send(cloneStreamMsg{status: "info", message: "No repositories selected to clone.", done: true, summary: "No repositories cloned (0 selected)"})
 		return
 	}
 
-	if !send(cloneStreamMsg{
-		status:  "info",
-		message: fmt.Sprintf("Found %d repositories to clone. Starting concurrent clone workers...", len(repos)),
-	}) {
+	if !send(cloneStreamMsg{status: "info", message: fmt.Sprintf("Found %d repositories to clone. Starting concurrent clone workers...", len(repos))}) {
 		return
 	}
-
 	for _, r := range repos {
-		if !send(cloneStreamMsg{
-			status:  "info",
-			message: fmt.Sprintf("Queued: %s (%s)", r.Name, r.CloneURL),
-		}) {
+		if !send(cloneStreamMsg{status: "info", message: fmt.Sprintf("Queued: %s (%s)", r.Name, r.CloneURL)}) {
 			return
 		}
 	}
 
-	userLogin := ""
-	if m.currentUser != nil {
-		userLogin = m.currentUser.Login
-	}
-
-	results := m.scanner.CloneMissingRepos(ctx, m.currentDir, repos, m.token, userLogin, 3, func(repoName, status, message string, pct int, err error) {
-		send(cloneStreamMsg{
-			repoName: repoName,
-			status:   status,
-			message:  message,
-			err:      err,
-		})
+	results := m.scanner.CloneMissingRepos(ctx, m.currentDir, repos, m.token, m.currentLogin(), 3, func(repoName, status, message string, pct int, err error) {
+		send(cloneStreamMsg{repoName: repoName, status: status, message: message, err: err})
 	})
 
-	succeeded := 0
-	failed := 0
+	succeeded, failed := 0, 0
 	for _, res := range results {
 		if res.Success {
 			succeeded++
@@ -1524,10 +1685,5 @@ func (m Model) executeCloneRepos(ctx context.Context, ch chan<- cloneStreamMsg, 
 	}
 
 	summary := fmt.Sprintf("Cloned %d repositories (%d succeeded, %d failed)", len(repos), succeeded, failed)
-	send(cloneStreamMsg{
-		status:  "info",
-		message: summary,
-		done:    true,
-		summary: summary,
-	})
+	send(cloneStreamMsg{status: "info", message: summary, done: true, summary: summary})
 }
