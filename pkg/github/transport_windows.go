@@ -190,7 +190,7 @@ func (t *platformTransport) do(ctx context.Context, method, fullURL, token strin
 	var hdr strings.Builder
 	hdr.WriteString("Accept: application/vnd.github+json\r\n")
 	hdr.WriteString("X-GitHub-Api-Version: " + APIVersion + "\r\n")
-	if tok := strings.TrimSpace(token); tok != "" {
+	if tok := sanitizeToken(token); tok != "" {
 		hdr.WriteString("Authorization: Bearer " + tok + "\r\n")
 	}
 	if len(body) > 0 {

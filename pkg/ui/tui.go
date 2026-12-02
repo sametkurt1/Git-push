@@ -342,14 +342,40 @@ type tuiInput struct {
 
 func (t *tuiInput) Value() string { return string(t.runes) }
 
+func sanitizeInputRunes(in []rune) []rune {
+	clean := make([]rune, 0, len(in))
+	for _, r := range in {
+		// Drop NUL (emitted by Windows coninput on Ctrl/Alt/CapsLock/modifier keys),
+		// control characters (\r, \n, \t, ESC, DEL, etc.), and invisible BOM/zero-width paste artifacts.
+		if r == 0 || unicode.IsControl(r) || r == '\uFEFF' || r == '\u200B' || r == '\u200C' || r == '\u200D' {
+			continue
+		}
+		clean = append(clean, r)
+	}
+	return clean
+}
+
+func sanitizeTokenInput(raw string) string {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, r := range raw {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) ||
+			r == '\uFEFF' || r == '\u200B' || r == '\u200C' || r == '\u200D' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
 func (t *tuiInput) SetValue(s string) {
-	t.runes = []rune(s)
+	t.runes = sanitizeInputRunes([]rune(s))
 	t.cursor = len(t.runes)
 }
 
 func (t *tuiInput) Configure(placeholder, value string, password bool, width int) {
 	t.placeholder = placeholder
-	t.runes = []rune(value)
+	t.runes = sanitizeInputRunes([]rune(value))
 	t.cursor = len(t.runes)
 	t.password = password
 	t.width = width
@@ -392,6 +418,10 @@ func (t *tuiInput) Update(msg tea.KeyMsg) {
 			t.runes = append(t.runes[:t.cursor-1], t.runes[t.cursor:]...)
 			t.cursor--
 		}
+	case tea.KeyCtrlV:
+		if clip, err := platform.ReadClipboardText(); err == nil && clip != "" {
+			t.insertRunes([]rune(clip))
+		}
 	case tea.KeySpace:
 		t.insertRunes([]rune{' '})
 	case tea.KeyRunes:
@@ -400,12 +430,7 @@ func (t *tuiInput) Update(msg tea.KeyMsg) {
 }
 
 func (t *tuiInput) insertRunes(in []rune) {
-	clean := make([]rune, 0, len(in))
-	for _, r := range in {
-		if r != '\r' && r != '\n' {
-			clean = append(clean, r)
-		}
-	}
+	clean := sanitizeInputRunes(in)
 	if len(clean) == 0 {
 		return
 	}
@@ -836,7 +861,7 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case modeInputToken:
 		switch msg.Type {
 		case tea.KeyEnter:
-			tok := strings.TrimSpace(m.textInput.Value())
+			tok := sanitizeTokenInput(m.textInput.Value())
 			m.token = tok
 			s := m.configMgr.GetSettings()
 			s.GitHubToken = tok

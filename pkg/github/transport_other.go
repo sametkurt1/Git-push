@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 type platformTransport struct {
@@ -47,7 +46,7 @@ func (t *platformTransport) do(ctx context.Context, method, fullURL, token strin
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", APIVersion)
 	req.Header.Set("User-Agent", "GitHub-Push-Manager-Go")
-	if tok := strings.TrimSpace(token); tok != "" {
+	if tok := sanitizeToken(token); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	if len(body) > 0 {

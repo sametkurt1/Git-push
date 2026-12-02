@@ -10,7 +10,7 @@ Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlar
 
 - **🖱️ Windows ve Linux Çift Tık Desteği:**
   - **Linux:** Proje klasöründeki `GitHub-Push-Manager.desktop` kısayoluna veya doğrudan `bin/gpm-linux` ikilisine çift tıkladığınızda, TTY olmadığını (`isatty`) algılayıp sisteminizdeki terminal öykünücüsünü (`konsole`, `alacritty`, `kitty`, `gnome-terminal`, `ptyxis`, `kgx`, `xfce4-terminal`, `wezterm`, `foot`, `ghostty`, `tilix`, `xterm` vb.) otomatik açar.
-  - **Windows:** `bin/gpm.exe` dosyasına çift tıklayarak doğrudan çalıştırabilirsiniz. Başlangıç hatasında konsol penceresi hemen kapanmaz, okumanız için Enter bekler.
+  - **Windows:** Proje klasöründeki `GitHub-Push-Manager.bat` başlatıcısına veya doğrudan `bin/gpm.exe` dosyasına çift tıklayarak çalıştırabilirsiniz. `GitHub-Push-Manager.bat`, `bin/gpm.exe` henüz derlenmemişse Go ile otomatik derler, UTF-8 konsol modunu açar ve başlangıç hatasında konsol penceresini hemen kapatmadan beklemede tutar.
 - **⚡ Platforma Özel Yerel Optimizasyonlar:**
   - **Windows:** GitHub API istekleri doğrudan yerel **WinHTTP (`winhttp.dll`)** üzerinden çalışır (Schannel TLS 1.3, sistem sertifika deposu, otomatik sistem proxy ve küçük `.exe` boyutu). Git komutları `CREATE_NO_WINDOW` ve `core.fscache=true` ile çalışır.
   - **Linux:** Standart Go `net/http` istemcisi, `Setpgid` süreç grubu temizliği (zaman aşımında yetim süreç bırakmaz) ve `SSH_ASKPASS_REQUIRE=never` ile arka planda takılma olmadan çalışır.
@@ -41,8 +41,13 @@ Terminalde tekrar tekrar `git add .`, `git commit -m "..."`, `git push` komutlar
 
 ---
 
-## 🖱️ Linux'ta Çift Tık ile Çalıştırma
+## 🖱️ Windows ve Linux'ta Çift Tık ile Çalıştırma
 
+### Windows
+- Proje klasöründeki **`GitHub-Push-Manager.bat`** dosyasına (veya derlenmiş **`bin\gpm.exe`** dosyasına) doğrudan çift tıklayın.
+- `bin\gpm.exe` henüz mevcut değilse `GitHub-Push-Manager.bat` (Go kuruluysa) otomatik olarak derleyip başlatır. Bir proje klasörünü `GitHub-Push-Manager.bat` üzerine sürükleyip bırakarak o klasörle de açabilirsiniz.
+
+### Linux
 1. **Proje Klasöründen Doğrudan Çift Tık:**
    - **`GitHub-Push-Manager.desktop`** veya doğrudan **`bin/gpm-linux`** dosyasına çift tıklayın.
 2. **Masaüstü ve Uygulama Menüsüne Simgeli Kurulum (Önerilen):**

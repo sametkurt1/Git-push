@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/samet/github-push-manager/pkg/models"
 )
@@ -132,8 +133,21 @@ func ensureTimeout(ctx context.Context, fallback time.Duration) (context.Context
 	return context.WithTimeout(ctx, fallback)
 }
 
+func sanitizeToken(raw string) string {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, r := range raw {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) ||
+			r == '\uFEFF' || r == '\u200B' || r == '\u200C' || r == '\u200D' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
 func repoCacheKey(token, owner, repo string) string {
-	tok := strings.TrimSpace(token)
+	tok := sanitizeToken(token)
 	scope := "anon"
 	if tok != "" {
 		h := fnv.New64a()
@@ -158,19 +172,20 @@ func (c *Client) putCacheEntry(key string, entry repoCacheEntry) {
 }
 
 func (c *Client) doRequest(ctx context.Context, method, endpoint, token string, body []byte) (*apiResponse, error) {
-	return c.transport.do(ctx, method, c.getBaseURL()+endpoint, token, body)
+	return c.transport.do(ctx, method, c.getBaseURL()+endpoint, sanitizeToken(token), body)
 }
 
 // VerifyToken validates the Personal Access Token against /user.
 func (c *Client) VerifyToken(ctx context.Context, token string) (*models.GitHubUser, error) {
-	if strings.TrimSpace(token) == "" {
+	cleanToken := sanitizeToken(token)
+	if cleanToken == "" {
 		return nil, fmt.Errorf("GitHub token boş olamaz")
 	}
 
 	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
 	defer cancel()
 
-	res, err := c.doRequest(reqCtx, "GET", "/user", token, nil)
+	res, err := c.doRequest(reqCtx, "GET", "/user", cleanToken, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +325,8 @@ type CreateRepoRequest struct {
 
 // CreateRepository creates a new repository on the authenticated user's account.
 func (c *Client) CreateRepository(ctx context.Context, token string, req CreateRepoRequest) (*models.RemoteRepo, error) {
-	if strings.TrimSpace(token) == "" {
+	cleanToken := sanitizeToken(token)
+	if cleanToken == "" {
 		return nil, fmt.Errorf("GitHub deposu oluşturmak için token gereklidir")
 	}
 
@@ -322,7 +338,7 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 	reqCtx, cancel := ensureTimeout(ctx, DefaultTimeout)
 	defer cancel()
 
-	res, err := c.doRequest(reqCtx, "POST", "/user/repos", token, bodyBytes)
+	res, err := c.doRequest(reqCtx, "POST", "/user/repos", cleanToken, bodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("GitHub API'ye bağlanılamadı: %w", err)
 	}
@@ -374,7 +390,8 @@ func (c *Client) CreateRepository(ctx context.Context, token string, req CreateR
 // ListUserRepos fetches all repositories owned by the user (both public and private),
 // handling GitHub API pagination so no repositories are missed when count exceeds 100.
 func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.RemoteRepo, error) {
-	if strings.TrimSpace(token) == "" {
+	cleanToken := sanitizeToken(token)
+	if cleanToken == "" {
 		return nil, fmt.Errorf("GitHub token gereklidir")
 	}
 
@@ -385,7 +402,7 @@ func (c *Client) ListUserRepos(ctx context.Context, token string) ([]models.Remo
 	const perPage = 100
 
 	for page := 1; page <= maxPaginationPages; page++ {
-		pageRepos, hasNext, err := c.fetchUserReposPage(reqCtx, token, page, perPage)
+		pageRepos, hasNext, err := c.fetchUserReposPage(reqCtx, cleanToken, page, perPage)
 		if err != nil {
 			return nil, err
 		}

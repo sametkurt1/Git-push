@@ -162,3 +162,24 @@ func TestResolveDataDir_PortableVsUserConfig(t *testing.T) {
 		t.Fatalf("expected GPM_PORTABLE=1 to enable portable mode: dir=%q portable=%v err=%v", dirForce, isForce, err)
 	}
 }
+
+func TestConfigSanitizesControlAndNullChars(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Simulate Windows coninput NUL bytes persisted in config.json.
+	raw := `{"githubToken":"\u0000ghp_abc\u0000def 123\r\n","lastScannedDir":"\u0000C:\\Projeler\u0000"}`
+	if err := os.WriteFile(filepath.Join(tmpDir, ConfigFile), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManagerWithDir(tmpDir)
+	if err != nil {
+		t.Fatalf("NewManagerWithDir failed: %v", err)
+	}
+	got := mgr.GetSettings()
+	if got.GitHubToken != "ghp_abcdef123" {
+		t.Fatalf("expected sanitized token 'ghp_abcdef123', got %q", got.GitHubToken)
+	}
+	if got.LastScannedDir != `C:\Projeler` {
+		t.Fatalf("expected sanitized LastScannedDir, got %q", got.LastScannedDir)
+	}
+}

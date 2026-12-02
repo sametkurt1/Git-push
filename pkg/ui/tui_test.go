@@ -506,3 +506,48 @@ func TestDirtyPullChoiceAndAutoLinkFlows(t *testing.T) {
 		t.Fatalf("expected guidance mentioning 'o' for unlinked project, got cmd=%v status=%q", cmd3, m.statusText)
 	}
 }
+
+func TestInputStripsWindowsNullAndControlRunes(t *testing.T) {
+	var in tuiInput
+	in.Configure("token", "", true, 40)
+
+	// Simulate Bubble Tea Windows coninput sending NUL runes on Ctrl/Alt/modifier keys during paste/typing.
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{0}})
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ghp_abc")})
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{0, '\r', '\n', '\uFEFF', '\u200B'}})
+	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("123")})
+	if got := in.Value(); got != "ghp_abc123" {
+		t.Fatalf("expected NUL/control runes stripped, got %q", got)
+	}
+
+	// Turkish characters and normal spaces must remain intact in non-token inputs.
+	var textIn tuiInput
+	textIn.Configure("msg", "", false, 40)
+	textIn.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{0, 'Ş', 'ğ', 'ü', 'ö', 'ç', 'ı', 'İ', ' ', '1', 0}})
+	if got := textIn.Value(); got != "Şğüöçıİ 1" {
+		t.Fatalf("expected Turkish text preserved, got %q", got)
+	}
+
+	// Token submit modal must also strip accidental spaces and control runes before saving.
+	m := setupTestModel(t)
+	m.token = ""
+	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m = newM.(Model)
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{0}})
+	m = newM.(Model)
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ghp_test_token_42 ")})
+	m = newM.(Model)
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{0}})
+	m = newM.(Model)
+	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = newM.(Model)
+	if cmd == nil {
+		t.Fatalf("expected verification cmd on token submit")
+	}
+	if m.token != "ghp_test_token_42" {
+		t.Fatalf("expected clean token saved in model, got %q", m.token)
+	}
+	if saved := m.configMgr.GetSettings().GitHubToken; saved != "ghp_test_token_42" {
+		t.Fatalf("expected clean token saved in config, got %q", saved)
+	}
+}

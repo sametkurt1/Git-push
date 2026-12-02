@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/samet/github-push-manager/pkg/models"
 )
@@ -166,15 +167,40 @@ func defaultSettings() models.AppSettings {
 	}
 }
 
+func stripControlChars(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) || r == '\uFEFF' || r == '\u200B' || r == '\u200C' || r == '\u200D' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+func sanitizeToken(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) ||
+			r == '\uFEFF' || r == '\u200B' || r == '\u200C' || r == '\u200D' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
 func normalizeSettings(s models.AppSettings) models.AppSettings {
 	defaults := defaultSettings()
-	s.GitPath = strings.TrimSpace(s.GitPath)
+	s.GitPath = strings.TrimSpace(stripControlChars(s.GitPath))
 	if s.GitPath == "" {
 		s.GitPath = defaults.GitPath
 	}
-	s.GitHubToken = strings.TrimSpace(s.GitHubToken)
-	s.LastScannedDir = strings.TrimSpace(s.LastScannedDir)
-	s.DefaultCommitPrefix = strings.TrimSpace(s.DefaultCommitPrefix)
+	s.GitHubToken = sanitizeToken(s.GitHubToken)
+	s.LastScannedDir = strings.TrimSpace(stripControlChars(s.LastScannedDir))
+	s.DefaultCommitPrefix = strings.TrimSpace(stripControlChars(s.DefaultCommitPrefix))
 	if s.DefaultCommitPrefix == "" {
 		s.DefaultCommitPrefix = defaults.DefaultCommitPrefix
 	}

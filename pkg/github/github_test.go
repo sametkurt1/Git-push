@@ -232,3 +232,29 @@ func TestCreateRepository_UpdatesCacheAndIsolatesTokens(t *testing.T) {
 		t.Fatalf("expected anonymous scope not to read authenticated private repo cache")
 	}
 }
+
+func TestVerifyToken_SanitizesNullAndControlChars(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"login":"samet","name":"Samet","public_repos":5,"total_private_repos":3}`))
+	}))
+	defer server.Close()
+
+	client := NewClient()
+	client.SetBaseURL(server.URL)
+
+	// Simulate Windows coninput injecting NUL bytes and paste artifacts around a PAT.
+	dirtyToken := "\x00ghp_clean\x00token\uFEFF_123 \r\n"
+	user, err := client.VerifyToken(context.Background(), dirtyToken)
+	if err != nil {
+		t.Fatalf("VerifyToken failed on dirty token: %v", err)
+	}
+	if user == nil || user.Login != "samet" {
+		t.Fatalf("unexpected user: %+v", user)
+	}
+	if gotAuth != "Bearer ghp_cleantoken_123" {
+		t.Fatalf("expected clean Authorization header, got %q", gotAuth)
+	}
+}
