@@ -1,5 +1,3 @@
-//go:build windows
-
 package git
 
 import (
@@ -18,10 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/samet/github-push-manager/pkg/models"
+	"github.com/samet/github-push-manager/pkg/platform"
 )
 
 const (
@@ -31,8 +29,6 @@ const (
 	DefaultTimeout = 60 * time.Second
 	// NetworkTimeout is the extended timeout for push/fetch/clone operations.
 	NetworkTimeout = 180 * time.Second
-
-	createNoWindow = 0x08000000
 )
 
 // Sentinel errors for clear caller inspection via errors.Is.
@@ -109,7 +105,7 @@ var (
 	stackGitIgnoreRules = map[models.TechStack]string{
 		models.StackNodeJS:  "# Node.js\nnode_modules/\n.pnp\n.pnp.js\ndist/\nbuild/\nout/\n.next/\n.nuxt/\ncoverage/\n.cache/\n.vscode/\n.idea/\n",
 		models.StackPython:  "# Python\n__pycache__/\n*.py[cod]\n*$py.class\nvenv/\n.venv/\nenv/\ndist/\n*.egg-info/\n.pytest_cache/\n",
-		models.StackGo:      "# Go\n*.exe\n*.exe~\n*.dll\nbin/\n",
+		models.StackGo:      "# Go\n*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\nbin/\n",
 		models.StackRust:    "# Rust\n/target/\n",
 		models.StackDotNet:  "# .NET\nbin/\nobj/\n*.user\n*.suo\n.vs/\n",
 		models.StackJava:    "# Java\ntarget/\nbuild/\n.gradle/\n*.class\n*.jar\n*.war\n.idea/\n",
@@ -136,11 +132,12 @@ client_secret*.json
 id_rsa*
 .npmrc
 
-# Logs & Windows temporary files
+# Logs & OS temporary files
 *.log
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
+.DS_Store
 Thumbs.db
 desktop.ini
 `
@@ -206,7 +203,7 @@ func (s *Service) getRepoLock(projectPath string) *repoLock {
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
-	key := strings.ToLower(clean)
+	key := normalizeLockKey(clean)
 
 	s.repoLocksMu.Lock()
 	defer s.repoLocksMu.Unlock()
@@ -235,7 +232,7 @@ func (s *Service) lockRepo(ctx context.Context, projectPath string) (func(), err
 	return lock.Unlock, nil
 }
 
-// ValidateGitBinary resolves and caches git.exe via PATH and standard Windows Git install directories.
+// ValidateGitBinary resolves and caches the git executable via PATH and standard OS install directories.
 func (s *Service) ValidateGitBinary() (string, error) {
 	s.binMu.RLock()
 	cached := s.resolvedBin
@@ -244,14 +241,14 @@ func (s *Service) ValidateGitBinary() (string, error) {
 		return cached, nil
 	}
 
-	resolved, err := exec.LookPath(s.gitPath)
-	if err != nil && strings.EqualFold(s.gitPath, "git") {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Git", "cmd", "git.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Git", "cmd", "git.exe"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Git", "cmd", "git.exe"),
-		}
-		for _, c := range candidates {
+	candidate := strings.TrimSpace(s.gitPath)
+	if candidate == "" || platform.IsForeignAbsolutePath(candidate) {
+		candidate = "git"
+	}
+
+	resolved, err := exec.LookPath(candidate)
+	if err != nil && strings.EqualFold(candidate, "git") {
+		for _, c := range fallbackGitPaths() {
 			if c != "" {
 				if info, stErr := os.Stat(c); stErr == nil && !info.IsDir() {
 					resolved, err = c, nil
@@ -261,7 +258,7 @@ func (s *Service) ValidateGitBinary() (string, error) {
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("%w (%q). Lütfen Git for Windows'u yükleyin ve PATH ortam değişkenine ekleyin: %v", ErrGitNotFound, s.gitPath, err)
+		return "", fmt.Errorf("%w (%q). Lütfen Git'i yükleyin ve PATH ortam değişkenine ekleyin: %v", ErrGitNotFound, s.gitPath, err)
 	}
 
 	s.binMu.Lock()
@@ -354,17 +351,13 @@ func (s *Service) execUnlocked(ctx context.Context, dir string, args []string, o
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Prepend Windows-optimized flags: unescaped Unicode paths + NTFS fscache.
-	fullArgs := make([]string, 0, len(args)+4)
-	fullArgs = append(fullArgs, "-c", "core.quotePath=false", "-c", "core.fscache=true")
+	prefixArgs := platformGitPrefixArgs()
+	fullArgs := make([]string, 0, len(prefixArgs)+len(args))
+	fullArgs = append(fullArgs, prefixArgs...)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(cmdCtx, gitBin, fullArgs...)
-	cmd.WaitDelay = 3 * time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindow,
-	}
+	configureCmd(cmd)
 
 	if strings.TrimSpace(dir) != "" {
 		cmd.Dir = filepath.Clean(dir)
@@ -378,6 +371,7 @@ func (s *Service) execUnlocked(ctx context.Context, dir string, args []string, o
 		"GCM_MODALPROMPT":     "0",
 		"GIT_ASKPASS":         "",
 		"SSH_ASKPASS":         "",
+		"SSH_ASKPASS_REQUIRE": "never",
 		"GIT_SSH_COMMAND":     "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
 	}
 	for k, v := range opts.ExtraEnv {
@@ -468,15 +462,15 @@ func (s *Service) execUnlocked(ctx context.Context, dir string, args []string, o
 }
 
 func mergeEnv(base []string, overrides map[string]string) []string {
-	overrideUpper := make(map[string]bool, len(overrides))
+	overrideNorm := make(map[string]bool, len(overrides))
 	for k := range overrides {
-		overrideUpper[strings.ToUpper(k)] = true
+		overrideNorm[normalizeEnvKey(k)] = true
 	}
 
 	result := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
 		idx := strings.IndexByte(entry, '=')
-		if idx <= 0 || !overrideUpper[strings.ToUpper(entry[:idx])] {
+		if idx <= 0 || !overrideNorm[normalizeEnvKey(entry[:idx])] {
 			result = append(result, entry)
 		}
 	}
@@ -1167,6 +1161,10 @@ func (s *Service) AddRemote(ctx context.Context, projectPath, name, remoteURL st
 	}
 	defer unlock()
 
+	return s.addRemoteUnlocked(ctx, projectPath, name, remoteURL)
+}
+
+func (s *Service) addRemoteUnlocked(ctx context.Context, projectPath, name, remoteURL string) error {
 	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
 		return err
 	}
@@ -1457,8 +1455,9 @@ func (s *Service) pullCore(
 		return &ConflictError{Files: conflicts, Aborted: false}
 	}
 	if len(dirtyTracked) > 0 {
+		summary := summarizeFileList(dirtyTracked, 5)
 		return fmt.Errorf("%w (%s) — pull öncesinde bu değişiklikleri commit'leyin veya stash'leyin",
-			ErrDirtyWorkingTree, strings.Join(dirtyTracked, ", "))
+			ErrDirtyWorkingTree, summary)
 	}
 
 	authArgs, authEnv := s.BuildAuthConfig(token, username, remoteURL)
@@ -1608,6 +1607,8 @@ func (s *Service) translateGitError(action string, err error, stdout, stderr str
 	switch {
 	case strings.Contains(combined, "index.lock"):
 		return fmt.Errorf("%s başarısız: .git/index.lock kilit dosyası çakışması oluştu; başka bir Git/IDE işlemi çalışmadığından emin olun: %w", action, err)
+	case strings.Contains(combined, "does not have a commit checked out") || strings.Contains(combined, "unable to index file"):
+		return fmt.Errorf("%s başarısız: Proje içinde boş veya bozuk bir alt '.git' klasörü tespit edildi. Bu alt klasörü silip tekrar deneyin: %w", action, err)
 	case strings.Contains(combined, "exceeds github's file size limit") || strings.Contains(combined, "gh001"):
 		return fmt.Errorf("%s başarısız: GitHub 100 MB dosya boyutu sınırı aşıldı. Büyük dosyayı .gitignore'a ekleyin veya Git LFS kullanın: %w", action, err)
 	case strings.Contains(combined, "refusing to merge unrelated histories"):
@@ -1703,9 +1704,367 @@ func (s *Service) Clone(
 		},
 	}
 
+	_, preStatErr := os.Stat(cleanDir)
+	existedBefore := preStatErr == nil
+
 	stdout, stderr, err := s.execUnlocked(ctx, parent, cloneArgs, opts)
 	if err != nil {
+		if !existedBefore {
+			// Remove any partially initialized broken directory left behind by a failed git clone.
+			_ = os.RemoveAll(cleanDir)
+		}
 		return s.translateGitError("Klonlama (git clone)", err, stdout, stderr)
 	}
 	return nil
+}
+
+func summarizeFileList(files []string, maxShow int) string {
+	if len(files) <= maxShow || maxShow <= 0 {
+		return strings.Join(files, ", ")
+	}
+	return fmt.Sprintf("%s (+%d dosya daha)", strings.Join(files[:maxShow], ", "), len(files)-maxShow)
+}
+
+// ConnectResult summarizes the outcome of linking a local directory to an existing remote repository.
+type ConnectResult struct {
+	Branch      string
+	RemoteURL   string
+	RemoteEmpty bool
+	HadCommits  bool
+	DiffCount   int
+}
+
+// SyncFromRemoteResult summarizes a stash-backed synchronization with the remote branch.
+type SyncFromRemoteResult struct {
+	Branch  string
+	Stashed bool
+}
+
+// ConnectExistingRemote initializes Git (if needed), attaches origin, fetches remote refs,
+// and links the local branch to the remote default branch without overwriting any local files.
+func (s *Service) ConnectExistingRemote(
+	ctx context.Context,
+	projectPath, remoteURL, preferredBranch, token, username string,
+) (*ConnectResult, error) {
+	cleanURL := s.SanitizeCloneURL(remoteURL)
+	if cleanURL == "" {
+		return nil, fmt.Errorf("uzak depo URL'si boş olamaz")
+	}
+
+	cleanDir := filepath.Clean(strings.TrimSpace(projectPath))
+	info, err := os.Stat(cleanDir)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("hedef klasör bulunamadı: %s", cleanDir)
+	}
+	if _, err := s.ValidateGitBinary(); err != nil {
+		return nil, err
+	}
+
+	unlock, err := s.lockRepo(ctx, cleanDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if !s.IsGitRepo(cleanDir) {
+		if _, _, err := s.execUnlocked(ctx, cleanDir, []string{"init"}, nil); err != nil {
+			return nil, fmt.Errorf("git init başarısız: %w", err)
+		}
+		if _, _, err := s.execUnlocked(ctx, cleanDir, []string{"branch", "-M", "main"}, nil); err != nil {
+			return nil, fmt.Errorf("varsayılan branch 'main' olarak ayarlanamadı: %w", err)
+		}
+	}
+
+	if err := s.addRemoteUnlocked(ctx, cleanDir, "origin", cleanURL); err != nil {
+		return nil, err
+	}
+
+	authArgs, authEnv := s.BuildAuthConfig(token, username, cleanURL)
+	fetchArgs := append(append([]string(nil), authArgs...), "fetch", "--prune", "origin")
+	stdout, stderr, err := s.execUnlocked(ctx, cleanDir, fetchArgs, &ExecOptions{
+		Timeout:  NetworkTimeout,
+		ExtraEnv: authEnv,
+	})
+	if err != nil {
+		return nil, s.translateGitError("Uzak depo bağlantısı (git fetch)", err, stdout, stderr)
+	}
+
+	remoteBranch := s.detectRemoteDefaultBranchUnlocked(ctx, cleanDir, "origin", preferredBranch, authArgs, authEnv)
+	hasCommits := s.hasCommitsUnlocked(ctx, cleanDir)
+
+	if remoteBranch == "" {
+		localBranch, _ := s.getBranchUnlocked(ctx, cleanDir)
+		if localBranch == "" {
+			localBranch = "main"
+		}
+		return &ConnectResult{
+			Branch:      localBranch,
+			RemoteURL:   cleanURL,
+			RemoteEmpty: true,
+			HadCommits:  hasCommits,
+		}, nil
+	}
+
+	remoteRef := fmt.Sprintf("refs/remotes/origin/%s", remoteBranch)
+	if !hasCommits {
+		// Unborn local branch: point HEAD to remoteBranch and reset index ONLY (--mixed),
+		// leaving every single file on disk untouched.
+		if _, _, err := s.execUnlocked(ctx, cleanDir, []string{"symbolic-ref", "HEAD", "refs/heads/" + remoteBranch}, nil); err != nil {
+			return nil, fmt.Errorf("yerel branch ayarlanamadı (%s): %w", remoteBranch, err)
+		}
+		if _, _, err := s.execUnlocked(ctx, cleanDir, []string{"reset", "--mixed", remoteRef}, nil); err != nil {
+			return nil, fmt.Errorf("uzak depo geçmişi bağlanamadı: %w", err)
+		}
+		_, _, _ = s.execUnlocked(ctx, cleanDir, []string{"branch", "--set-upstream-to=origin/" + remoteBranch, remoteBranch}, nil)
+
+		diffCount := 0
+		if st, stErr := s.getStatusV2Core(ctx, cleanDir); stErr == nil && st != nil {
+			diffCount = len(st.Files)
+		}
+		return &ConnectResult{
+			Branch:      remoteBranch,
+			RemoteURL:   cleanURL,
+			RemoteEmpty: false,
+			HadCommits:  false,
+			DiffCount:   diffCount,
+		}, nil
+	}
+
+	localBranch, _ := s.getBranchUnlocked(ctx, cleanDir)
+	if localBranch != "" {
+		_, _, _ = s.execUnlocked(ctx, cleanDir, []string{"branch", "--set-upstream-to=origin/" + remoteBranch, localBranch}, nil)
+	}
+	diffCount := 0
+	if st, stErr := s.getStatusV2Core(ctx, cleanDir); stErr == nil && st != nil {
+		diffCount = len(st.Files)
+	}
+	return &ConnectResult{
+		Branch:      localBranch,
+		RemoteURL:   cleanURL,
+		RemoteEmpty: false,
+		HadCommits:  true,
+		DiffCount:   diffCount,
+	}, nil
+}
+
+// PullWithAutoStash runs git pull --rebase --autostash so users with uncommitted local work
+// can safely pull remote updates without losing edits; aborts cleanly on conflict.
+func (s *Service) PullWithAutoStash(
+	ctx context.Context,
+	projectPath, remote, token, username string,
+	onProgress func(message string, percent int),
+) error {
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	remote, remoteURL, branch, err := s.prepareRemoteOp(ctx, projectPath, remote, "pull")
+	if err != nil {
+		return err
+	}
+
+	if conflicts, inProgress := s.detectExistingConflictsCore(ctx, projectPath); len(conflicts) > 0 || inProgress {
+		return &ConflictError{Files: conflicts, Aborted: false}
+	}
+
+	hasCommits := s.hasCommitsUnlocked(ctx, projectPath)
+	authArgs, authEnv := s.BuildAuthConfig(token, username, remoteURL)
+	pullArgs := append([]string(nil), authArgs...)
+	if hasCommits {
+		pullArgs = append(pullArgs, "pull", "--rebase", "--autostash", "--progress", remote, branch)
+	} else {
+		pullArgs = append(pullArgs, "pull", "--progress", remote, branch)
+	}
+
+	opts := &ExecOptions{
+		Timeout:  NetworkTimeout,
+		ExtraEnv: authEnv,
+		OnStderr: func(line string) {
+			if onProgress != nil {
+				onProgress(line, 50)
+			}
+		},
+	}
+
+	stdout, stderr, pullErr := s.execUnlocked(ctx, projectPath, pullArgs, opts)
+	if pullErr == nil {
+		return nil
+	}
+
+	if isConflictOutput(stdout, stderr, pullErr) || s.hasInProgressMergeOrRebase(projectPath) {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		conflictFiles := s.collectConflictFilesCore(cleanupCtx, projectPath, stdout+"\n"+stderr)
+		aborted := s.abortInProgressMergeOrRebase(cleanupCtx, projectPath)
+		return &ConflictError{Files: conflictFiles, Aborted: aborted, Err: pullErr}
+	}
+
+	return s.translateGitError("Pull (--autostash)", pullErr, stdout, stderr)
+}
+
+// SyncFromRemote fetches the remote branch, safely backs up any local differences into git stash,
+// and updates the working tree to match the remote branch.
+func (s *Service) SyncFromRemote(
+	ctx context.Context,
+	projectPath, remote, preferredBranch, token, username string,
+) (*SyncFromRemoteResult, error) {
+	if remote == "" {
+		remote = "origin"
+	}
+
+	unlock, err := s.lockRepo(ctx, projectPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if err := s.validateRepoUnlocked(ctx, projectPath); err != nil {
+		return nil, err
+	}
+
+	remoteURL, hasRemote, _ := s.getRemoteInfoUnlocked(ctx, projectPath, remote)
+	if !hasRemote {
+		return nil, fmt.Errorf("%w: '%s' uzak deposu tanımlı değil", ErrNoRemote, remote)
+	}
+
+	if conflicts, inProgress := s.detectExistingConflictsCore(ctx, projectPath); len(conflicts) > 0 || inProgress {
+		return nil, &ConflictError{Files: conflicts, Aborted: false}
+	}
+
+	authArgs, authEnv := s.BuildAuthConfig(token, username, remoteURL)
+	fetchArgs := append(append([]string(nil), authArgs...), "fetch", "--prune", remote)
+	stdout, stderr, err := s.execUnlocked(ctx, projectPath, fetchArgs, &ExecOptions{
+		Timeout:  NetworkTimeout,
+		ExtraEnv: authEnv,
+	})
+	if err != nil {
+		return nil, s.translateGitError("Uzak depo güncelleme (git fetch)", err, stdout, stderr)
+	}
+
+	localBranch, _ := s.getBranchUnlocked(ctx, projectPath)
+	targetBranch := ""
+	if localBranch != "" && s.hasRefUnlocked(ctx, projectPath, fmt.Sprintf("refs/remotes/%s/%s", remote, localBranch)) {
+		targetBranch = localBranch
+	}
+	if targetBranch == "" {
+		targetBranch = s.detectRemoteDefaultBranchUnlocked(ctx, projectPath, remote, preferredBranch, authArgs, authEnv)
+	}
+	if targetBranch == "" {
+		return nil, fmt.Errorf("uzak depoda (%s) henüz indirilecek bir branch/commit bulunmuyor", remote)
+	}
+
+	remoteRef := fmt.Sprintf("refs/remotes/%s/%s", remote, targetBranch)
+	if !s.hasCommitsUnlocked(ctx, projectPath) {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"symbolic-ref", "HEAD", "refs/heads/" + targetBranch}, nil); err != nil {
+			return nil, fmt.Errorf("yerel branch ayarlanamadı (%s): %w", targetBranch, err)
+		}
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"reset", "--mixed", remoteRef}, nil); err != nil {
+			return nil, fmt.Errorf("uzak depo geçmişi bağlanamadı: %w", err)
+		}
+	}
+
+	stashed := false
+	if st, stErr := s.getStatusV2Core(ctx, projectPath); stErr == nil && st != nil && len(st.Files) > 0 {
+		stashMsg := "GitHub Push Manager auto-backup before remote sync"
+		_, stashStderr, stashErr := s.execUnlocked(ctx, projectPath, []string{"stash", "push", "--include-untracked", "-m", stashMsg}, nil)
+		if stashErr != nil {
+			lowerStash := strings.ToLower(stashStderr + " " + stashErr.Error())
+			if strings.Contains(lowerStash, "author identity") || strings.Contains(lowerStash, "tell me who you are") {
+				_, _, stashErr = s.execUnlocked(ctx, projectPath, []string{
+					"-c", "user.name=GitHub Push Manager",
+					"-c", "user.email=gpm-backup@local",
+					"stash", "push", "--include-untracked", "-m", stashMsg,
+				}, nil)
+			}
+		}
+		if stashErr != nil {
+			return nil, fmt.Errorf("yerel değişiklikler yedeklenemedi (git stash): %w", stashErr)
+		}
+		stashed = true
+	}
+
+	if localBranch != targetBranch {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"checkout", "-B", targetBranch, remoteRef}, nil); err != nil {
+			return nil, fmt.Errorf("uzak branch'e geçilemedi (%s): %w", targetBranch, err)
+		}
+	} else {
+		if _, _, err := s.execUnlocked(ctx, projectPath, []string{"reset", "--hard", remoteRef}, nil); err != nil {
+			return nil, fmt.Errorf("çalışma dizini uzak sürümle eşitlenemedi: %w", err)
+		}
+	}
+	_, _, _ = s.execUnlocked(ctx, projectPath, []string{"branch", "--set-upstream-to=" + remote + "/" + targetBranch, targetBranch}, nil)
+
+	return &SyncFromRemoteResult{
+		Branch:  targetBranch,
+		Stashed: stashed,
+	}, nil
+}
+
+func (s *Service) hasRefUnlocked(ctx context.Context, projectPath, ref string) bool {
+	_, _, err := s.execUnlocked(ctx, projectPath, []string{"rev-parse", "--verify", "--quiet", ref}, &ExecOptions{Timeout: 5 * time.Second})
+	return err == nil
+}
+
+func (s *Service) detectRemoteDefaultBranchUnlocked(
+	ctx context.Context,
+	projectPath, remote, preferredBranch string,
+	authArgs []string,
+	authEnv map[string]string,
+) string {
+	remotePrefix := remote + "/"
+
+	// 1. Check refs/remotes/<remote>/HEAD if already set
+	if out, _, err := s.execUnlocked(ctx, projectPath, []string{"symbolic-ref", "--short", "refs/remotes/" + remote + "/HEAD"}, &ExecOptions{Timeout: 5 * time.Second}); err == nil {
+		b := strings.TrimPrefix(strings.TrimSpace(out), remotePrefix)
+		if b != "" && s.hasRefUnlocked(ctx, projectPath, "refs/remotes/"+remote+"/"+b) {
+			return b
+		}
+	}
+
+	// 2. Ask remote directly via ls-remote --symref <remote> HEAD
+	lsArgs := append(append([]string(nil), authArgs...), "ls-remote", "--symref", remote, "HEAD")
+	if out, _, err := s.execUnlocked(ctx, projectPath, lsArgs, &ExecOptions{Timeout: 15 * time.Second, ExtraEnv: authEnv}); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "ref: refs/heads/") {
+				rest := strings.TrimPrefix(line, "ref: refs/heads/")
+				fields := strings.Fields(rest)
+				if len(fields) > 0 && fields[0] != "" && s.hasRefUnlocked(ctx, projectPath, "refs/remotes/"+remote+"/"+fields[0]) {
+					return fields[0]
+				}
+			}
+		}
+	}
+
+	// 3. Preferred branch (from GitHub API default_branch)
+	if pref := strings.TrimSpace(preferredBranch); pref != "" {
+		if s.hasRefUnlocked(ctx, projectPath, "refs/remotes/"+remote+"/"+pref) {
+			return pref
+		}
+	}
+
+	// 4. Common default branch names
+	for _, cand := range []string{"main", "master"} {
+		if s.hasRefUnlocked(ctx, projectPath, "refs/remotes/"+remote+"/"+cand) {
+			return cand
+		}
+	}
+
+	// 5. Any fetched remote branch
+	if out, _, err := s.execUnlocked(ctx, projectPath, []string{"for-each-ref", "--format=%(refname:short)", "refs/remotes/" + remote + "/"}, &ExecOptions{Timeout: 5 * time.Second}); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || line == remotePrefix+"HEAD" {
+				continue
+			}
+			b := strings.TrimPrefix(line, remotePrefix)
+			if b != "" {
+				return b
+			}
+		}
+	}
+
+	return ""
 }

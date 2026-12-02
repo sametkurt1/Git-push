@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=GitHub Push Manager
+GenericName=Git & GitHub Yöneticisi
+Comment=Projelerinizi tarayın, yönetin ve GitHub'a tek tuşla gönderin
+Exec=sh -c "p=\\${1#file://}; dir=\\$(dirname \\"\\$p\\"); exec \\"\\$dir/scripts/launch-linux.sh\\"" _ %k
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;RevisionControl;
+Keywords=git;github;push;pull;repo;gpm;
+StartupNotify=false

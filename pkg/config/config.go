@@ -45,29 +45,74 @@ type Manager struct {
 
 // NewManager initializes the configuration directory based on portability rules and UserConfigDir.
 func NewManager() (*Manager, error) {
+	exePath, _ := os.Executable()
+	if exePath != "" {
+		if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
+			exePath = resolved
+		}
+	}
+
+	dataDir, isPortable, err := resolveDataDir(
+		exePath,
+		os.Getenv("GPM_DATA_DIR"),
+		os.Getenv("GPM_PORTABLE"),
+		os.UserConfigDir,
+		os.UserHomeDir,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return newManagerWithDir(dataDir, isPortable)
+}
+
+func resolveDataDir(
+	exePath string,
+	envDataDir string,
+	envPortable string,
+	userConfigFn func() (string, error),
+	homeDirFn func() (string, error),
+) (string, bool, error) {
+	if custom := strings.TrimSpace(envDataDir); custom != "" {
+		return filepath.Clean(custom), false, nil
+	}
+
 	baseDir := "."
-	if exePath, err := os.Executable(); err == nil {
+	if strings.TrimSpace(exePath) != "" {
 		baseDir = filepath.Dir(exePath)
 	} else if wd, wdErr := os.Getwd(); wdErr == nil {
 		baseDir = wd
 	}
 
 	portableDir := filepath.Join(baseDir, "data")
-	if isWritable(portableDir) {
-		return newManagerWithDir(portableDir, true)
-	}
+	portableMarker := filepath.Join(baseDir, ".portable")
+	forcePortable := strings.EqualFold(strings.TrimSpace(envPortable), "true") || strings.TrimSpace(envPortable) == "1"
 
-	userConfig, err := os.UserConfigDir()
-	if err != nil {
-		homeDir, homeErr := os.UserHomeDir()
-		if homeErr != nil {
-			return nil, fmt.Errorf("kullanıcı yapılandırma dizini belirlenemedi: %w", err)
+	if forcePortable || dirExists(portableDir) || pathExists(portableMarker) {
+		if isWritable(portableDir) {
+			return portableDir, true, nil
 		}
-		userConfig = homeDir
 	}
 
-	dataDir := filepath.Join(userConfig, AppName)
-	return newManagerWithDir(dataDir, false)
+	userConfig, err := userConfigFn()
+	if err != nil || strings.TrimSpace(userConfig) == "" {
+		homeDir, homeErr := homeDirFn()
+		if homeErr != nil {
+			return "", false, fmt.Errorf("kullanıcı yapılandırma dizini belirlenemedi: %w", err)
+		}
+		userConfig = filepath.Join(homeDir, ".config")
+	}
+
+	return filepath.Clean(filepath.Join(userConfig, AppName)), false, nil
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // NewManagerWithDir initializes a Manager rooted at a specific directory (useful for isolated tests).
@@ -79,7 +124,7 @@ func NewManagerWithDir(dataDir string) (*Manager, error) {
 }
 
 func newManagerWithDir(dataDir string, isPortable bool) (*Manager, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("yapılandırma klasörü oluşturulamadı (%s): %w", dataDir, err)
 	}
 
@@ -96,7 +141,7 @@ func newManagerWithDir(dataDir string, isPortable bool) (*Manager, error) {
 }
 
 func isWritable(dir string) bool {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
 	}
 	f, err := os.CreateTemp(dir, ".write_test_*")
@@ -187,6 +232,13 @@ func (m *Manager) SaveSettings(settings models.AppSettings) error {
 	return nil
 }
 
+// DataDir returns the active directory storing config.json and history.json.
+func (m *Manager) DataDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.dataDir
+}
+
 // IsPortable returns whether the application is running in portable data mode.
 func (m *Manager) IsPortable() bool {
 	m.mu.RLock()
@@ -247,7 +299,7 @@ func (m *Manager) LogActivity(action, projectPath, projectName, status, details 
 
 func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 

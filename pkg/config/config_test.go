@@ -119,3 +119,46 @@ func TestConfigNormalizationPartialJSONAndUniqueLogIDs(t *testing.T) {
 		t.Fatalf("expected secrets sanitized in history, got %+v", history)
 	}
 }
+
+func TestResolveDataDir_PortableVsUserConfig(t *testing.T) {
+	binDir := t.TempDir()
+	fakeExe := filepath.Join(binDir, "gpm")
+	userCfgRoot := t.TempDir()
+	homeRoot := t.TempDir()
+
+	cfgFn := func() (string, error) { return userCfgRoot, nil }
+	homeFn := func() (string, error) { return homeRoot, nil }
+
+	// 1. Default without ./data uses OS UserConfigDir cleanly.
+	dir, portable, err := resolveDataDir(fakeExe, "", "", cfgFn, homeFn)
+	if err != nil || portable || dir != filepath.Join(userCfgRoot, AppName) {
+		t.Fatalf("unexpected default resolveDataDir: dir=%q portable=%v err=%v", dir, portable, err)
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "data")); !os.IsNotExist(err) {
+		t.Fatalf("expected binDir/data not to be auto-created in standard mode")
+	}
+
+	// 2. GPM_DATA_DIR override.
+	customDir := filepath.Join(t.TempDir(), "custom-gpm")
+	dirCustom, portableCustom, err := resolveDataDir(fakeExe, customDir, "", cfgFn, homeFn)
+	if err != nil || portableCustom || dirCustom != customDir {
+		t.Fatalf("custom env override failed: dir=%q portable=%v err=%v", dirCustom, portableCustom, err)
+	}
+
+	// 3. Existing ./data enables portable mode.
+	portableDir := filepath.Join(binDir, "data")
+	if err := os.MkdirAll(portableDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dirPort, isPort, err := resolveDataDir(fakeExe, "", "", cfgFn, homeFn)
+	if err != nil || !isPort || dirPort != portableDir {
+		t.Fatalf("expected portable mode with existing ./data: dir=%q portable=%v err=%v", dirPort, isPort, err)
+	}
+
+	// 4. GPM_PORTABLE=1 creates and enables portable ./data.
+	freshBinDir := t.TempDir()
+	dirForce, isForce, err := resolveDataDir(filepath.Join(freshBinDir, "gpm"), "", "1", cfgFn, homeFn)
+	if err != nil || !isForce || dirForce != filepath.Join(freshBinDir, "data") {
+		t.Fatalf("expected GPM_PORTABLE=1 to enable portable mode: dir=%q portable=%v err=%v", dirForce, isForce, err)
+	}
+}

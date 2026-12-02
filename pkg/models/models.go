@@ -78,6 +78,8 @@ type Project struct {
 	GitHubRepo          string            `json:"githubRepo"`
 	GitHubExists        *bool             `json:"githubExists"`
 	GitHubHTMLURL       string            `json:"githubHtmlUrl"`
+	GitHubCloneURL      string            `json:"githubCloneUrl,omitempty"`
+	GitHubDefaultBranch string            `json:"githubDefaultBranch,omitempty"`
 	GitHubMatchStatus   GitHubMatchStatus `json:"githubMatchStatus"`
 	ChangesCount        int               `json:"changesCount"`
 	AheadCount          int               `json:"aheadCount"`

@@ -37,6 +37,7 @@ var ignoredDirs = map[string]bool{
 	"obj":                       true,
 	"bin":                       true,
 	".git":                      true,
+	"lost+found":                true,
 }
 
 var reGitHubRemoteFallback = regexp.MustCompile(`(?i)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$`)
@@ -156,6 +157,9 @@ func (s *Scanner) scanSingleProject(
 			res := s.checkRepoWithLimit(ctx, token, currentUser.Login, cleanRepoName, remoteSem)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
+			project.GitHubCloneURL = res.CloneURL
+			project.GitHubDefaultBranch = res.DefaultBranch
+			project.IsRemoteEmpty = res.IsEmpty
 			if res.Exists != nil && !*res.Exists {
 				project.GitHubMatchStatus = models.MatchNotOnGitHub
 			}
@@ -209,12 +213,16 @@ func (s *Scanner) scanSingleProject(
 			res := s.checkRepoWithLimit(ctx, token, project.GitHubOwner, project.GitHubRepo, remoteSem)
 			project.GitHubExists = res.Exists
 			project.GitHubHTMLURL = res.HTMLURL
+			project.GitHubCloneURL = res.CloneURL
+			project.GitHubDefaultBranch = res.DefaultBranch
 			project.IsRemoteEmpty = res.IsEmpty
 		}
 	} else if isGitHubRemote && refreshRemote && s.githubClient != nil {
 		res := s.checkRepoWithLimit(ctx, token, project.GitHubOwner, project.GitHubRepo, remoteSem)
 		project.GitHubExists = res.Exists
 		project.GitHubHTMLURL = res.HTMLURL
+		project.GitHubCloneURL = res.CloneURL
+		project.GitHubDefaultBranch = res.DefaultBranch
 		project.IsRemoteEmpty = res.IsEmpty
 
 		switch {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -36,5 +37,17 @@ func TestResolveTargetDir(t *testing.T) {
 	}
 	if !filepath.IsAbs(dir4) || filepath.Base(dir4) == "." {
 		t.Errorf("expected resolved absolute path for '.', got %q", dir4)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir failed: %v", err)
+	}
+	dir5, err := resolveTargetDir("~/Projeler", "")
+	if err != nil {
+		t.Fatalf("resolveTargetDir tilde failed: %v", err)
+	}
+	if dir5 != filepath.Join(home, "Projeler") {
+		t.Errorf("expected expanded home subdir %q, got %q", filepath.Join(home, "Projeler"), dir5)
 	}
 }

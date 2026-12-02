@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -14,21 +16,29 @@ import (
 	"github.com/samet/github-push-manager/pkg/git"
 	"github.com/samet/github-push-manager/pkg/github"
 	"github.com/samet/github-push-manager/pkg/models"
+	"github.com/samet/github-push-manager/pkg/platform"
 	"github.com/samet/github-push-manager/pkg/scanner"
 	"github.com/samet/github-push-manager/pkg/ui"
 )
 
-const Version = "2.0.0"
+const Version = "2.1.0"
 
 func resolveTargetDir(dirFlag, lastScanned string) (string, error) {
-	targetDir := strings.TrimSpace(dirFlag)
-	if targetDir == "" {
-		targetDir = strings.TrimSpace(lastScanned)
+	raw := strings.TrimSpace(dirFlag)
+	if raw == "" {
+		raw = strings.TrimSpace(lastScanned)
 	}
-	if targetDir == "" {
-		targetDir = "."
+	if raw == "" {
+		raw = "."
 	}
-	absDir, err := filepath.Abs(targetDir)
+	expanded, err := platform.ExpandPath(raw)
+	if err != nil {
+		return "", fmt.Errorf("dizin yolu çözümlenemedi: %w", err)
+	}
+	if platform.IsForeignAbsolutePath(expanded) {
+		return filepath.Clean(expanded), nil
+	}
+	absDir, err := filepath.Abs(expanded)
 	if err != nil {
 		return "", fmt.Errorf("dizin yolu çözümlenemedi: %w", err)
 	}
@@ -41,11 +51,17 @@ func main() {
 	pushDir := flag.String("push", "", "Path of the project to stage, commit, and push headlessly")
 	commitMsg := flag.String("m", "Update project files", "Commit message for headless push")
 	cloneMissing := flag.Bool("clone-missing", false, "Fetch and clone all missing remote repositories into the target directory")
+	noTerminal := flag.Bool("no-terminal", false, "Disable automatic terminal emulator launch when double-clicked on Linux")
+	inTerminal := flag.Bool("in-terminal", false, "Internal flag set when re-launched inside a terminal emulator")
 	showVersion := flag.Bool("version", false, "Print version")
 	flag.Parse()
 
+	if *inTerminal {
+		platform.SetLaunchedByDoubleClick(true)
+	}
+
 	if *showVersion {
-		fmt.Printf("GitHub Push Manager v%s (Go Single-Binary)\n", Version)
+		fmt.Printf("GitHub Push Manager v%s (Go Single-Binary - %s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return
 	}
 
@@ -64,15 +80,37 @@ func main() {
 		os.Exit(1)
 	}
 
+	isHeadlessCLI := modeCount > 0
+
+	// When launched in interactive TUI mode via double-click on Linux (no TTY),
+	// automatically open the user's preferred terminal emulator and re-launch inside it.
+	if !isHeadlessCLI && !*noTerminal {
+		relaunched, termErr := platform.EnsureTerminalForTUI(os.Args[1:])
+		if relaunched {
+			return
+		}
+		if termErr != nil {
+			if errors.Is(termErr, platform.ErrNoTerminal) {
+				fmt.Fprintf(os.Stderr, "Hata: %v\n", termErr)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "Uyarı: %v\n", termErr)
+		}
+	}
+
 	cfgMgr, err := config.NewManager()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Yapılandırma başlatılamadı: %v\n", err)
+		if !isHeadlessCLI {
+			platform.PauseIfDoubleClicked()
+		}
 		os.Exit(1)
 	}
 
 	settings := cfgMgr.GetSettings()
 	gitService := git.NewService(settings.GitPath)
 	githubClient := github.NewClient()
+	defer githubClient.Close()
 
 	var exitCode int
 	switch {
@@ -87,6 +125,9 @@ func main() {
 	}
 
 	if exitCode != 0 {
+		if !isHeadlessCLI {
+			platform.PauseIfDoubleClicked()
+		}
 		os.Exit(exitCode)
 	}
 }
@@ -133,6 +174,9 @@ func runScan(gitService *git.Service, githubClient *github.Client, settings mode
 		if p.Error != "" {
 			fmt.Printf("  ✖ ERROR: %s\n", p.Error)
 		}
+		if !p.HasRemote && p.GitHubExists != nil && *p.GitHubExists && p.GitHubHTMLURL != "" {
+			fmt.Printf("  ℹ GITHUB REPO EXISTS (%s) — yerel klasör bağlı değil (TUI'de 'o' ile bağlayın)\n", p.GitHubHTMLURL)
+		}
 		if len(p.SensitiveFilesFound) > 0 {
 			fmt.Printf("  ⚠ SENSITIVE FILES FOUND: %v\n", p.SensitiveFilesFound)
 		}
@@ -150,7 +194,12 @@ func runPush(gitService *git.Service, cfgMgr *config.Manager, settings models.Ap
 		return 1
 	}
 
-	targetDir, err := filepath.Abs(strings.TrimSpace(pushDir))
+	expandedPush, err := platform.ExpandPath(pushDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Proje yolu çözümlenemedi: %v\n", err)
+		return 1
+	}
+	targetDir, err := filepath.Abs(expandedPush)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Proje yolu çözümlenemedi: %v\n", err)
 		return 1
@@ -161,7 +210,12 @@ func runPush(gitService *git.Service, cfgMgr *config.Manager, settings models.Ap
 	defer cancel()
 
 	fmt.Printf("Staging, committing ('%s') & pushing to remote...\n", commitMsg)
+	lastMsg, lastPct := "", -1
 	err = gitService.StageCommitAndPush(ctx, targetDir, "origin", commitMsg, settings.GitHubToken, "", func(msg string, pct int) {
+		if msg == lastMsg && pct == lastPct {
+			return
+		}
+		lastMsg, lastPct = msg, pct
 		fmt.Printf("  [%3d%%] %s\n", pct, msg)
 	})
 	if err != nil {

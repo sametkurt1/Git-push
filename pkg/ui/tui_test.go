@@ -373,4 +373,136 @@ func TestNativeInputAndANSIRenderer(t *testing.T) {
 	if len(strings.Split(joined, "\n")) != 2 {
 		t.Fatalf("expected 2 joined rows, got %q", joined)
 	}
+
+	wrapped := wrapVisual(warnStyle.Render("This is a very long error message that must wrap cleanly without breaking boxes"), 30)
+	if len(strings.Split(wrapped, "\n")) < 2 {
+		t.Fatalf("expected wrapped output to span multiple lines, got %q", wrapped)
+	}
+}
+
+func TestInputDirTildeExpansion(t *testing.T) {
+	m := setupTestModel(t)
+	m.mode = modeInputDir
+	m.textInput.SetValue("~")
+
+	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = newM.(Model)
+	if cmd == nil {
+		t.Fatalf("expected scan cmd for valid '~' directory")
+	}
+	if m.currentDir == "~" || m.currentDir == "" {
+		t.Fatalf("expected '~' to expand to home directory, got %q", m.currentDir)
+	}
+}
+
+func TestLinkRepoFlow_SelectAndSortMatch(t *testing.T) {
+	m := setupTestModel(t)
+	m.projects = []*models.Project{
+		{Name: "Tumlesik-Eklenti", Path: t.TempDir(), IsGitRepo: false, HasRemote: false},
+	}
+
+	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	m = newM.(Model)
+	if m.mode != modeActionBusy || cmd == nil {
+		t.Fatalf("expected modeActionBusy and fetch cmd on 'o', got mode=%v cmd=%v", m.mode, cmd)
+	}
+
+	repos := []models.RemoteRepo{
+		{Name: "alpha-tool", FullName: "samet/alpha-tool", CloneURL: "https://github.com/samet/alpha-tool.git"},
+		{Name: "tumlesik_eklenti", FullName: "samet/tumlesik_eklenti", CloneURL: "https://github.com/samet/tumlesik_eklenti.git", DefaultBranch: "master"},
+		{Name: "zeta-app", FullName: "samet/zeta-app", CloneURL: "https://github.com/samet/zeta-app.git"},
+	}
+	newM, _ = m.Update(linkReposFoundMsg{repos: repos})
+	m = newM.(Model)
+
+	if m.mode != modeSelectLinkRepo {
+		t.Fatalf("expected modeSelectLinkRepo, got %v", m.mode)
+	}
+	if len(m.linkRepos) != 3 || m.linkRepos[0].Name != "tumlesik_eklenti" {
+		t.Fatalf("expected matching repo sorted first, got %+v", m.linkRepos)
+	}
+	if !strings.Contains(m.View(), "[MATCH]") {
+		t.Fatalf("expected [MATCH] indicator in link selector view")
+	}
+
+	newM, linkCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = newM.(Model)
+	if m.mode != modeActionBusy || linkCmd == nil {
+		t.Fatalf("expected modeActionBusy and link cmd on Enter, got mode=%v cmd=%v", m.mode, linkCmd)
+	}
+}
+
+func TestDirtyPullChoiceAndAutoLinkFlows(t *testing.T) {
+	m := setupTestModel(t)
+	existsTrue := true
+	m.projects = []*models.Project{
+		{
+			Name:         "Tumlesik-Eklenti",
+			Path:         t.TempDir(),
+			IsGitRepo:    true,
+			HasRemote:    true,
+			ChangesCount: 24,
+		},
+		{
+			Name:           "Git-push",
+			Path:           t.TempDir(),
+			IsGitRepo:      false,
+			HasRemote:      false,
+			GitHubExists:   &existsTrue,
+			GitHubCloneURL: "https://github.com/samet/Git-push.git",
+		},
+		{
+			Name:      "Unlinked-Folder",
+			Path:      t.TempDir(),
+			IsGitRepo: false,
+			HasRemote: false,
+		},
+	}
+
+	// 1. Pressing 'l' on dirty linked repo opens modeDirtyPullChoice instead of failing
+	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = newM.(Model)
+	if m.mode != modeDirtyPullChoice {
+		t.Fatalf("expected modeDirtyPullChoice on dirty repo pull, got %v", m.mode)
+	}
+	view := m.View()
+	if !strings.Contains(view, "[1]") || !strings.Contains(view, "[2]") {
+		t.Fatalf("expected [1] and [2] options in dirty pull choice view, got: %s", view)
+	}
+
+	// Choosing '1' starts autostash pull
+	newM, cmd1 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m = newM.(Model)
+	if m.mode != modeActionBusy || cmd1 == nil {
+		t.Fatalf("expected autostash pull cmd on '1', got mode=%v cmd=%v", m.mode, cmd1)
+	}
+	m.mode = modeNormal
+
+	// Pressing 'l' again and choosing '2' starts stash-backed GitHub sync
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = newM.(Model)
+	newM, cmd2 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	m = newM.(Model)
+	if m.mode != modeActionBusy || cmd2 == nil {
+		t.Fatalf("expected sync-from-remote cmd on '2', got mode=%v cmd=%v", m.mode, cmd2)
+	}
+	m.mode = modeNormal
+
+	// 2. Verified non-git project: 'p' opens commit modal directly (auto-links on push)
+	m.selectedIndex = 1
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = newM.(Model)
+	if m.mode != modeInputCommit {
+		t.Fatalf("expected 'p' on verified non-git project to open commit modal, got %v", m.mode)
+	}
+	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = newM.(Model)
+
+	// 3. Unlinked non-git project: 'l' shows clear guidance instead of silently doing nothing
+	m.selectedIndex = 2
+	newM, cmd3 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = newM.(Model)
+	if cmd3 != nil || !strings.Contains(m.statusText, "'o'") {
+		t.Fatalf("expected guidance mentioning 'o' for unlinked project, got cmd=%v status=%q", cmd3, m.statusText)
+	}
 }

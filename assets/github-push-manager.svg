@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#20223A"/>
+      <stop offset="100%" stop-color="#141526"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7D56F4"/>
+      <stop offset="100%" stop-color="#00FFAA"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#7D56F4" stroke-width="4"/>
+  <!-- Git branch stem -->
+  <path d="M40 94 V46" stroke="#7D56F4" stroke-width="8" stroke-linecap="round"/>
+  <path d="M40 72 C40 58 64 58 64 46" fill="none" stroke="#8BE9FD" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="40" cy="94" r="9" fill="#00FFAA"/>
+  <circle cx="40" cy="42" r="9" fill="#7D56F4" stroke="#E0E0E0" stroke-width="3"/>
+  <circle cx="64" cy="42" r="8" fill="#8BE9FD"/>
+  <!-- Push upward arrow -->
+  <path d="M88 94 V40" stroke="url(#accent)" stroke-width="9" stroke-linecap="round"/>
+  <path d="M72 54 L88 36 L104 54" fill="none" stroke="#00FFAA" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

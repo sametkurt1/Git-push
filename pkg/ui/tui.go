@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/samet/github-push-manager/pkg/git"
 	"github.com/samet/github-push-manager/pkg/github"
 	"github.com/samet/github-push-manager/pkg/models"
+	"github.com/samet/github-push-manager/pkg/platform"
 	"github.com/samet/github-push-manager/pkg/scanner"
 )
 
@@ -215,6 +218,76 @@ func clipVisual(s string, maxW int) string {
 	return sb.String()
 }
 
+// wrapVisual soft-wraps ANSI-styled text to maxW visual columns while preserving active SGR color codes across line breaks.
+func wrapVisual(s string, maxW int) string {
+	if maxW < 8 {
+		return s
+	}
+	inLines := strings.Split(s, "\n")
+	var outLines []string
+	for _, rawLine := range inLines {
+		if visualWidth(rawLine) <= maxW {
+			outLines = append(outLines, rawLine)
+			continue
+		}
+		var cur strings.Builder
+		var escBuf strings.Builder
+		activeSGR := ""
+		inEsc := false
+		w := 0
+
+		for _, r := range rawLine {
+			if inEsc {
+				escBuf.WriteRune(r)
+				cur.WriteRune(r)
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+					inEsc = false
+					seq := escBuf.String()
+					if seq == "\x1b[0m" || seq == "\x1b[m" {
+						activeSGR = ""
+					} else if strings.HasSuffix(seq, "m") {
+						activeSGR = seq
+					}
+					escBuf.Reset()
+				}
+				continue
+			}
+			if r == '\x1b' {
+				inEsc = true
+				escBuf.Reset()
+				escBuf.WriteRune(r)
+				cur.WriteRune(r)
+				continue
+			}
+
+			rw := runeDisplayWidth(r)
+			if w+rw > maxW && w > 0 {
+				if activeSGR != "" {
+					cur.WriteString("\x1b[0m")
+				}
+				outLines = append(outLines, cur.String())
+				cur.Reset()
+				w = 0
+				if activeSGR != "" {
+					cur.WriteString(activeSGR)
+				}
+				if r == ' ' {
+					continue
+				}
+			}
+			cur.WriteRune(r)
+			w += rw
+		}
+		if cur.Len() > 0 {
+			if activeSGR != "" && !strings.HasSuffix(cur.String(), "\x1b[0m") {
+				cur.WriteString("\x1b[0m")
+			}
+			outLines = append(outLines, cur.String())
+		}
+	}
+	return strings.Join(outLines, "\n")
+}
+
 func runeDisplayWidth(r rune) int {
 	if r == 0 || r == 0x200D || r == 0xFE0E || r == 0xFE0F || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 		return 0
@@ -308,6 +381,17 @@ func (t *tuiInput) Update(msg tea.KeyMsg) {
 	case tea.KeyCtrlU:
 		t.runes = t.runes[t.cursor:]
 		t.cursor = 0
+	case tea.KeyCtrlK:
+		t.runes = t.runes[:t.cursor]
+	case tea.KeyCtrlW:
+		for t.cursor > 0 && unicode.IsSpace(t.runes[t.cursor-1]) {
+			t.runes = append(t.runes[:t.cursor-1], t.runes[t.cursor:]...)
+			t.cursor--
+		}
+		for t.cursor > 0 && !unicode.IsSpace(t.runes[t.cursor-1]) {
+			t.runes = append(t.runes[:t.cursor-1], t.runes[t.cursor:]...)
+			t.cursor--
+		}
 	case tea.KeySpace:
 		t.insertRunes([]rune{' '})
 	case tea.KeyRunes:
@@ -380,8 +464,12 @@ const (
 	modeInputCommit
 	modeInputToken
 	modeInputDir
+	modeInputRemoteURL
 	modeActionBusy
 	modeSelectMissingRepos
+	modeSelectLinkRepo
+	modeDirtyPullChoice
+	modeConfirmSyncRemote
 )
 
 type startupMsg struct{}
@@ -415,6 +503,16 @@ type cloneStreamMsg struct {
 type missingReposFoundMsg struct {
 	repos []models.RemoteRepo
 	err   error
+}
+
+type linkReposFoundMsg struct {
+	repos []models.RemoteRepo
+	err   error
+}
+
+type dirtyPullPromptMsg struct {
+	project *models.Project
+	reason  string
 }
 
 // Model defines the Bubble Tea interactive state.
@@ -453,6 +551,12 @@ type Model struct {
 	selectedMissing     map[int]bool
 	missingCursorIndex  int
 	missingScrollOffset int
+
+	// Link existing GitHub repository & dirty pull flow state
+	linkRepos        []models.RemoteRepo
+	linkCursorIndex  int
+	linkScrollOffset int
+	dirtyPullProject *models.Project
 }
 
 // NewModel instantiates the UI state model.
@@ -463,15 +567,7 @@ func NewModel(
 	initialDir string,
 ) Model {
 	settings := configMgr.GetSettings()
-	dir := strings.TrimSpace(initialDir)
-	if dir == "" && strings.TrimSpace(settings.LastScannedDir) != "" {
-		if info, err := os.Stat(settings.LastScannedDir); err == nil && info.IsDir() {
-			dir = settings.LastScannedDir
-		}
-	}
-	if dir == "" {
-		dir = "."
-	}
+	dir := platform.ResolveInitialScanDir(initialDir, settings.LastScannedDir)
 	if absDir, err := filepath.Abs(dir); err == nil {
 		dir = absDir
 	}
@@ -542,6 +638,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.ensureProjectVisible()
 		m.ensureMissingVisible()
+		m.ensureLinkVisible()
 		m.syncInputWidth()
 		return m, nil
 
@@ -676,6 +773,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusText = fmt.Sprintf("Found %d missing repositories. [Space] Select, [a] Toggle All, [Enter] Clone, [Esc] Cancel", len(msg.repos))
 		return m, nil
 
+	case linkReposFoundMsg:
+		m.mode = modeNormal
+		if msg.err != nil {
+			m.statusText = warnStyle.Render("GitHub depoları alınamadı: " + msg.err.Error())
+			return m, nil
+		}
+		if len(msg.repos) == 0 {
+			m.mode = modeInputRemoteURL
+			m.configureInput("https://github.com/owner/repo.git", "", false)
+			m.statusText = "GitHub hesabında depo bulunamadı. Uzak depo URL'sini manuel girebilirsiniz."
+			return m, nil
+		}
+		sortedRepos := sortReposForProject(msg.repos, m.getSelectedProject())
+		m.mode = modeSelectLinkRepo
+		m.linkRepos = sortedRepos
+		m.linkCursorIndex = 0
+		m.linkScrollOffset = 0
+		m.showSyncLogs = false
+		m.statusText = fmt.Sprintf("%d GitHub deposu listelendi. [↑/↓] Seç, [Enter] Bağla, [u] Manuel URL, [Esc] İptal", len(sortedRepos))
+		return m, nil
+
+	case dirtyPullPromptMsg:
+		m.dirtyPullProject = msg.project
+		m.mode = modeDirtyPullChoice
+		m.statusText = msg.reason
+		return m, nil
+
 	case tea.KeyMsg:
 		return m.handleKeyMsg(msg)
 	}
@@ -747,7 +871,12 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.mode = modeNormal
 				return m, nil
 			}
-			cleanDir := filepath.Clean(dir)
+			cleanDir, expandErr := platform.ExpandPath(dir)
+			if expandErr != nil || cleanDir == "" {
+				m.mode = modeNormal
+				m.statusText = warnStyle.Render(fmt.Sprintf("Dizin yolu çözümlenemedi: %s", dir))
+				return m, nil
+			}
 			if absDir, absErr := filepath.Abs(cleanDir); absErr == nil {
 				cleanDir = absDir
 			}
@@ -777,8 +906,42 @@ func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.textInput.Update(msg)
 		return m, nil
 
+	case modeInputRemoteURL:
+		switch msg.Type {
+		case tea.KeyEnter:
+			proj := m.getSelectedProject()
+			if proj == nil {
+				m.mode = modeNormal
+				return m, nil
+			}
+			rawURL := strings.TrimSpace(m.textInput.Value())
+			if rawURL == "" {
+				m.mode = modeNormal
+				m.statusText = "Remote bağlantısı iptal edildi."
+				return m, nil
+			}
+			m.mode = modeActionBusy
+			m.statusText = fmt.Sprintf("'%s' uzak depoya bağlanıyor...", proj.Name)
+			return m, tea.Batch(m.spinner.Tick(), m.executeLinkRepoCmd(proj, rawURL, proj.GitHubDefaultBranch))
+		case tea.KeyEsc:
+			m.mode = modeNormal
+			m.statusText = "Remote bağlantısı iptal edildi."
+			return m, nil
+		}
+		m.textInput.Update(msg)
+		return m, nil
+
 	case modeSelectMissingRepos:
 		return m.handleMissingSelectorKey(msg)
+
+	case modeSelectLinkRepo:
+		return m.handleLinkSelectorKey(msg)
+
+	case modeDirtyPullChoice:
+		return m.handleDirtyPullChoiceKey(msg)
+
+	case modeConfirmSyncRemote:
+		return m.handleConfirmSyncRemoteKey(msg)
 
 	case modeActionBusy:
 		if msg.String() == "q" || msg.String() == "ctrl+c" {
@@ -872,6 +1035,129 @@ func (m Model) handleMissingSelectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) handleLinkSelectorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		if m.cloneCancel != nil {
+			m.cloneCancel()
+		}
+		return m, tea.Quit
+	case "esc", "q":
+		m.mode = modeNormal
+		m.linkRepos = nil
+		m.statusText = "Depo bağlama iptal edildi."
+	case "up", "k":
+		if m.linkCursorIndex > 0 {
+			m.linkCursorIndex--
+			m.ensureLinkVisible()
+		}
+	case "down", "j":
+		if m.linkCursorIndex < len(m.linkRepos)-1 {
+			m.linkCursorIndex++
+			m.ensureLinkVisible()
+		}
+	case "pgup":
+		m.linkCursorIndex = maxInt(0, m.linkCursorIndex-m.getMissingVisibleCount())
+		m.ensureLinkVisible()
+	case "pgdown":
+		if len(m.linkRepos) > 0 {
+			m.linkCursorIndex = minInt(len(m.linkRepos)-1, m.linkCursorIndex+m.getMissingVisibleCount())
+			m.ensureLinkVisible()
+		}
+	case "home", "g":
+		m.linkCursorIndex = 0
+		m.linkScrollOffset = 0
+	case "end", "G":
+		if len(m.linkRepos) > 0 {
+			m.linkCursorIndex = len(m.linkRepos) - 1
+			m.ensureLinkVisible()
+		}
+	case "u":
+		m.mode = modeInputRemoteURL
+		existing := ""
+		if proj := m.getSelectedProject(); proj != nil {
+			existing = proj.RemoteURL
+		}
+		m.configureInput("https://github.com/owner/repo.git", existing, false)
+	case "enter":
+		proj := m.getSelectedProject()
+		if proj == nil || len(m.linkRepos) == 0 || m.linkCursorIndex < 0 || m.linkCursorIndex >= len(m.linkRepos) {
+			m.mode = modeNormal
+			return m, nil
+		}
+		chosen := m.linkRepos[m.linkCursorIndex]
+		cloneURL := chosen.CloneURL
+		if cloneURL == "" && chosen.Owner != "" && chosen.Name != "" {
+			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", chosen.Owner, chosen.Name)
+		}
+		m.linkRepos = nil
+		m.mode = modeActionBusy
+		m.statusText = fmt.Sprintf("'%s' -> '%s' GitHub deposuna bağlanıyor...", proj.Name, chosen.FullName)
+		return m, tea.Batch(m.spinner.Tick(), m.executeLinkRepoCmd(proj, cloneURL, chosen.DefaultBranch))
+	}
+	return m, nil
+}
+
+func (m Model) handleDirtyPullChoiceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	proj := m.dirtyPullProject
+	if proj == nil {
+		proj = m.getSelectedProject()
+	}
+	switch msg.String() {
+	case "ctrl+c":
+		if m.cloneCancel != nil {
+			m.cloneCancel()
+		}
+		return m, tea.Quit
+	case "esc", "q", "n":
+		m.mode = modeNormal
+		m.dirtyPullProject = nil
+		m.statusText = "Pull iptal edildi."
+	case "1":
+		if proj == nil {
+			m.mode = modeNormal
+			return m, nil
+		}
+		m.dirtyPullProject = nil
+		m.mode = modeActionBusy
+		m.statusText = fmt.Sprintf("'%s' yerel değişiklikler korunarak pull (--autostash) yapılıyor...", proj.Name)
+		return m, tea.Batch(m.spinner.Tick(), m.executePullAutoStashCmd(proj))
+	case "2":
+		if proj == nil {
+			m.mode = modeNormal
+			return m, nil
+		}
+		m.dirtyPullProject = nil
+		m.mode = modeActionBusy
+		m.statusText = fmt.Sprintf("'%s' yerel farkları stash'e yedeklenip GitHub son sürümü çekiliyor...", proj.Name)
+		return m, tea.Batch(m.spinner.Tick(), m.executeSyncFromRemoteCmd(proj))
+	}
+	return m, nil
+}
+
+func (m Model) handleConfirmSyncRemoteKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		if m.cloneCancel != nil {
+			m.cloneCancel()
+		}
+		return m, tea.Quit
+	case "esc", "n", "q":
+		m.mode = modeNormal
+		m.statusText = "Uzak depo eşitleme iptal edildi."
+	case "enter", "y":
+		proj := m.getSelectedProject()
+		if proj == nil {
+			m.mode = modeNormal
+			return m, nil
+		}
+		m.mode = modeActionBusy
+		m.statusText = fmt.Sprintf("'%s' yerel farkları stash'e yedeklenip GitHub sürümü çekiliyor...", proj.Name)
+		return m, tea.Batch(m.spinner.Tick(), m.executeSyncFromRemoteCmd(proj))
+	}
+	return m, nil
+}
+
 func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
@@ -934,13 +1220,29 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.statusText = "Rescanning repositories (live GitHub check)..."
 		m.githubClient.ClearCache()
 		return m, tea.Batch(m.spinner.Tick(), m.scanProjectsCmd(m.currentDir, true, false))
+	case "o":
+		proj := m.getSelectedProject()
+		if proj == nil {
+			return m, nil
+		}
+		if strings.TrimSpace(m.token) != "" {
+			m.mode = modeActionBusy
+			m.statusText = fmt.Sprintf("'%s' için GitHub depolarınız listeleniyor...", proj.Name)
+			return m, tea.Batch(m.spinner.Tick(), m.fetchLinkReposCmd())
+		}
+		m.mode = modeInputRemoteURL
+		m.configureInput("https://github.com/owner/repo.git", proj.RemoteURL, false)
 	case "c":
 		proj := m.getSelectedProject()
 		if proj == nil {
 			return m, nil
 		}
-		if proj.HasRemote && proj.GitHubExists != nil && *proj.GitHubExists {
-			m.statusText = infoStyle.Render(fmt.Sprintf("'%s' already exists on GitHub. Press 'p' to push.", proj.GitHubRepo))
+		if proj.GitHubExists != nil && *proj.GitHubExists {
+			if proj.HasRemote {
+				m.statusText = infoStyle.Render(fmt.Sprintf("'%s' already exists on GitHub. Press 'p' to push.", proj.GitHubRepo))
+			} else {
+				m.statusText = warnStyle.Render(fmt.Sprintf("'%s' GitHub'da zaten mevcut! Mevcut depoya bağlamak için 'o' tuşuna basın.", proj.GitHubRepo))
+			}
 			return m, nil
 		}
 		m.mode = modeActionBusy
@@ -951,28 +1253,55 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if proj == nil {
 			return m, nil
 		}
-		if !proj.IsGitRepo {
-			m.statusText = "Not a git repo. Press 'i' to initialize."
+		canAutoLink := proj.GitHubExists != nil && *proj.GitHubExists && strings.TrimSpace(proj.GitHubCloneURL) != ""
+		if !proj.IsGitRepo && !canAutoLink {
+			m.statusText = warnStyle.Render("Git deposu değil. Mevcut GitHub deposuna bağlamak için 'o', yeni başlatmak için 'i' veya 'c' basın.")
 			return m, nil
 		}
-		if !proj.HasRemote {
-			m.statusText = warnStyle.Render("No remote configured. Press 'c' to create on GitHub and push.")
+		if proj.IsGitRepo && !proj.HasRemote && !canAutoLink {
+			m.statusText = warnStyle.Render("Uzak depo bağlı değil. Mevcut GitHub deposuna bağlamak için 'o', GitHub'da oluşturmak için 'c' basın.")
 			return m, nil
 		}
 		if proj.GitHubExists != nil && !*proj.GitHubExists {
-			m.statusText = warnStyle.Render(fmt.Sprintf("Repository '%s' not found on GitHub. Press 'c' to create it on GitHub and push.", proj.GitHubRepo))
+			m.statusText = warnStyle.Render(fmt.Sprintf("Repository '%s' not found on GitHub. Press 'o' to link an existing repo or 'c' to create new.", proj.GitHubRepo))
 			return m, nil
 		}
 		m.mode = modeInputCommit
 		m.configureInput(fmt.Sprintf("Enter commit message (default: %s)", m.defaultCommitMessage()), "", false)
 	case "l":
 		proj := m.getSelectedProject()
-		if proj == nil || !proj.IsGitRepo {
+		if proj == nil {
+			return m, nil
+		}
+		if !proj.IsGitRepo || !proj.HasRemote {
+			if proj.GitHubExists != nil && *proj.GitHubExists && strings.TrimSpace(proj.GitHubCloneURL) != "" {
+				m.mode = modeActionBusy
+				m.statusText = fmt.Sprintf("'%s' GitHub deposuna bağlanıyor...", proj.Name)
+				return m, tea.Batch(m.spinner.Tick(), m.executeLinkRepoCmd(proj, proj.GitHubCloneURL, proj.GitHubDefaultBranch))
+			}
+			m.statusText = warnStyle.Render("Uzak depo bağlı değil. Mevcut GitHub deposuna bağlamak için 'o' tuşuna basın.")
+			return m, nil
+		}
+		if proj.ChangesCount > 0 {
+			m.dirtyPullProject = proj
+			m.mode = modeDirtyPullChoice
+			m.statusText = fmt.Sprintf("'%s' klasöründe %d commit'lenmemiş değişiklik var.", proj.Name, proj.ChangesCount)
 			return m, nil
 		}
 		m.mode = modeActionBusy
 		m.statusText = "Pulling latest changes from remote..."
 		return m, tea.Batch(m.spinner.Tick(), m.executePullCmd(proj))
+	case "L":
+		proj := m.getSelectedProject()
+		if proj == nil {
+			return m, nil
+		}
+		canAutoLink := proj.GitHubExists != nil && *proj.GitHubExists && strings.TrimSpace(proj.GitHubCloneURL) != ""
+		if (!proj.IsGitRepo || !proj.HasRemote) && !canAutoLink {
+			m.statusText = warnStyle.Render("Uzak depo bağlı değil. Önce 'o' ile GitHub deposuna bağlayın.")
+			return m, nil
+		}
+		m.mode = modeConfirmSyncRemote
 	case "g":
 		proj := m.getSelectedProject()
 		if proj == nil {
@@ -1054,15 +1383,25 @@ func (m Model) executePushCmd(proj *models.Project, commitMsg string) tea.Cmd {
 		if proj.GitHubExists != nil && !*proj.GitHubExists {
 			return actionResultMsg{
 				success: false,
-				message: fmt.Sprintf("Repository '%s' not found on GitHub. Press 'c' to create it on GitHub and push.", proj.GitHubRepo),
+				message: fmt.Sprintf("Repository '%s' not found on GitHub. Press 'o' to link an existing repo or 'c' to create new.", proj.GitHubRepo),
 			}
 		}
+
+		// Auto-link verified GitHub repo if local folder has no .git or no remote yet (preserving local files).
+		if (!proj.IsGitRepo || !proj.HasRemote) && proj.GitHubExists != nil && *proj.GitHubExists && strings.TrimSpace(proj.GitHubCloneURL) != "" {
+			if _, linkErr := m.gitService.ConnectExistingRemote(ctx, proj.Path, proj.GitHubCloneURL, proj.GitHubDefaultBranch, token, userLogin); linkErr != nil {
+				m.configMgr.LogActivity("link_repo", proj.Path, proj.Name, "failed", linkErr.Error())
+				return actionResultMsg{success: false, message: fmt.Sprintf("Uzak depo bağlanamadı: %v", linkErr)}
+			}
+			m.configMgr.LogActivity("link_repo", proj.Path, proj.Name, "success", proj.GitHubCloneURL)
+		}
+
 		if err := m.gitService.StageCommitAndPush(ctx, proj.Path, "origin", commitMsg, token, userLogin, nil); err != nil {
 			m.configMgr.LogActivity("push", proj.Path, proj.Name, "failed", err.Error())
-			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err)}
+			return actionResultMsg{success: false, message: fmt.Sprintf("Push failed: %v", err), refreshRemote: true}
 		}
 		m.configMgr.LogActivity("push", proj.Path, proj.Name, "success", commitMsg)
-		return actionResultMsg{success: true, message: fmt.Sprintf("Pushed '%s' successfully!", proj.Name)}
+		return actionResultMsg{success: true, message: fmt.Sprintf("Pushed '%s' successfully!", proj.Name), refreshRemote: true}
 	}
 }
 
@@ -1134,11 +1473,114 @@ func (m Model) executePullCmd(proj *models.Project) tea.Cmd {
 		defer cancel()
 
 		if err := m.gitService.Pull(ctx, proj.Path, "origin", token, userLogin, nil); err != nil {
+			if errors.Is(err, git.ErrDirtyWorkingTree) {
+				return dirtyPullPromptMsg{
+					project: proj,
+					reason:  err.Error(),
+				}
+			}
 			m.configMgr.LogActivity("pull", proj.Path, proj.Name, "failed", err.Error())
 			return actionResultMsg{success: false, message: fmt.Sprintf("Pull failed: %v", err)}
 		}
 		m.configMgr.LogActivity("pull", proj.Path, proj.Name, "success", "Synced with remote")
 		return actionResultMsg{success: true, message: fmt.Sprintf("Pull complete for '%s'", proj.Name)}
+	}
+}
+
+func (m Model) executePullAutoStashCmd(proj *models.Project) tea.Cmd {
+	userLogin, token := m.currentLogin(), m.token
+	return func() tea.Msg {
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		if err := m.gitService.PullWithAutoStash(ctx, proj.Path, "origin", token, userLogin, nil); err != nil {
+			m.configMgr.LogActivity("pull", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Pull (--autostash) failed: %v", err)}
+		}
+		m.configMgr.LogActivity("pull", proj.Path, proj.Name, "success", "Pulled with --autostash")
+		return actionResultMsg{success: true, message: fmt.Sprintf("'%s' yerel değişiklikler korunarak güncellendi!", proj.Name)}
+	}
+}
+
+func (m Model) fetchLinkReposCmd() tea.Cmd {
+	token := m.token
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		repos, err := m.githubClient.ListUserRepos(ctx, token)
+		return linkReposFoundMsg{repos: repos, err: err}
+	}
+}
+
+func (m Model) executeLinkRepoCmd(proj *models.Project, remoteURL, preferredBranch string) tea.Cmd {
+	userLogin, token := m.currentLogin(), m.token
+	return func() tea.Msg {
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		res, err := m.gitService.ConnectExistingRemote(ctx, proj.Path, remoteURL, preferredBranch, token, userLogin)
+		if err != nil {
+			m.configMgr.LogActivity("link_repo", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("Bağlantı başarısız: %v", err)}
+		}
+
+		m.githubClient.ClearCache()
+		m.configMgr.LogActivity("link_repo", proj.Path, proj.Name, "success", res.RemoteURL)
+
+		var msg string
+		switch {
+		case res.RemoteEmpty:
+			msg = fmt.Sprintf("'%s' uzak depoya bağlandı (%s boş). İlk push için 'p' basın.", proj.Name, res.Branch)
+		case res.DiffCount == 0:
+			msg = fmt.Sprintf("'%s' GitHub'a (%s) bağlandı ve tamamen güncel!", proj.Name, res.Branch)
+		default:
+			msg = fmt.Sprintf("'%s' GitHub'a (%s) bağlandı (%d yerel fark). Göndermek için 'p', GitHub sürümünü çekmek için 'l' basın.", proj.Name, res.Branch, res.DiffCount)
+		}
+		return actionResultMsg{success: true, message: msg, refreshRemote: true}
+	}
+}
+
+func (m Model) executeSyncFromRemoteCmd(proj *models.Project) tea.Cmd {
+	userLogin, token := m.currentLogin(), m.token
+	return func() tea.Msg {
+		if proj == nil {
+			return actionResultMsg{success: false, message: "No project selected."}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		if (!proj.IsGitRepo || !proj.HasRemote) && proj.GitHubExists != nil && *proj.GitHubExists && strings.TrimSpace(proj.GitHubCloneURL) != "" {
+			if _, linkErr := m.gitService.ConnectExistingRemote(ctx, proj.Path, proj.GitHubCloneURL, proj.GitHubDefaultBranch, token, userLogin); linkErr != nil {
+				m.configMgr.LogActivity("sync_remote", proj.Path, proj.Name, "failed", linkErr.Error())
+				return actionResultMsg{success: false, message: fmt.Sprintf("Uzak depo bağlanamadı: %v", linkErr)}
+			}
+		}
+
+		res, err := m.gitService.SyncFromRemote(ctx, proj.Path, "origin", proj.GitHubDefaultBranch, token, userLogin)
+		if err != nil {
+			m.configMgr.LogActivity("sync_remote", proj.Path, proj.Name, "failed", err.Error())
+			return actionResultMsg{success: false, message: fmt.Sprintf("GitHub'dan eşitleme başarısız: %v", err)}
+		}
+
+		m.configMgr.LogActivity("sync_remote", proj.Path, proj.Name, "success", fmt.Sprintf("Synced to origin/%s (stashed=%v)", res.Branch, res.Stashed))
+		if res.Stashed {
+			return actionResultMsg{
+				success:       true,
+				message:       fmt.Sprintf("'%s' GitHub (%s) son sürümüne eşitlendi! Eski yerel farklar git stash içine yedeklendi.", proj.Name, res.Branch),
+				refreshRemote: true,
+			}
+		}
+		return actionResultMsg{
+			success:       true,
+			message:       fmt.Sprintf("'%s' GitHub (%s) son sürümüne eşitlendi!", proj.Name, res.Branch),
+			refreshRemote: true,
+		}
 	}
 }
 
@@ -1197,10 +1639,15 @@ func (m Model) View() string {
 
 	if m.mode == modeSelectMissingRepos {
 		sb.WriteString(m.renderMissingRepoSelector(maxInt(60, m.width-4)) + "\n\n")
+	} else if m.mode == modeSelectLinkRepo {
+		sb.WriteString(m.renderLinkRepoSelector(maxInt(60, m.width-4)) + "\n\n")
 	} else {
 		leftWidth, rightWidth := m.paneWidths()
 		sb.WriteString(joinHorizontal(m.renderProjectList(leftWidth), "  ", m.renderProjectDetails(rightWidth)) + "\n\n")
 	}
+
+	statusBoxWidth := maxInt(56, m.width-2)
+	statusInnerWidth := maxInt(48, statusBoxWidth-4)
 
 	switch m.mode {
 	case modeInputCommit:
@@ -1213,29 +1660,77 @@ func (m Model) View() string {
 					len(sel.SensitiveFilesFound), strings.Join(sel.SensitiveFilesFound, ", ")))
 			}
 		}
-		sb.WriteString(activeBox.Render(fmt.Sprintf("📝 Commit & Push: %s%s\n%s", projName, secretWarn, m.textInput.View())) + "\n")
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(fmt.Sprintf("📝 Commit & Push: %s%s\n%s", projName, secretWarn, m.textInput.View())) + "\n")
 	case modeInputToken:
-		sb.WriteString(activeBox.Render(fmt.Sprintf("🔑 GitHub Personal Access Token:\n%s", m.textInput.View())) + "\n")
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(fmt.Sprintf("🔑 GitHub Personal Access Token:\n%s", m.textInput.View())) + "\n")
 	case modeInputDir:
-		sb.WriteString(activeBox.Render(fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View())) + "\n")
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(fmt.Sprintf("📁 Change Directory:\n%s", m.textInput.View())) + "\n")
+	case modeInputRemoteURL:
+		projName := "Project"
+		if sel := m.getSelectedProject(); sel != nil {
+			projName = sel.Name
+		}
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(fmt.Sprintf("🔗 Connect Remote URL (%s):\n%s", projName, m.textInput.View())) + "\n")
+	case modeDirtyPullChoice:
+		projName := "Project"
+		changesCount := 0
+		target := m.dirtyPullProject
+		if target == nil {
+			target = m.getSelectedProject()
+		}
+		if target != nil {
+			projName = target.Name
+			changesCount = target.ChangesCount
+		}
+		prompt := fmt.Sprintf(
+			"⚠ '%s' klasöründe commit'lenmemiş yerel değişiklikler var (%d dosya).\n"+
+				"  [1] Stash + Pull (--autostash)   → Yerel düzenlemeleri koruyarak uzak güncellemeleri çek\n"+
+				"  [2] GitHub Son Sürümüne Eşitle   → Yerel farkları 'git stash'e yedekle ve GitHub sürümünü indir\n"+
+				"  [Esc] İptal",
+			projName, changesCount,
+		)
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(wrapVisual(prompt, statusInnerWidth)) + "\n")
+	case modeConfirmSyncRemote:
+		projName := "Project"
+		if sel := m.getSelectedProject(); sel != nil {
+			projName = sel.Name
+		}
+		prompt := fmt.Sprintf(
+			"⬇ GitHub'dan Eşitle (%s): Yerel farklar 'git stash'e yedeklenecek ve klasör GitHub'daki son sürüme çekilecek.\n  [Enter / y] Onayla   [Esc / n] İptal",
+			projName,
+		)
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(wrapVisual(prompt, statusInnerWidth)) + "\n")
 	case modeSelectMissingRepos:
 		statusMsg := m.statusText
 		if statusMsg == "" {
 			statusMsg = fmt.Sprintf("Selected %d of %d repositories. Press [Enter] to clone selected, or [Esc] to cancel.", m.countSelectedMissing(), len(m.missingRepos))
 		}
-		sb.WriteString(activeBox.Render(statusMsg) + "\n")
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(wrapVisual(statusMsg, statusInnerWidth)) + "\n")
+	case modeSelectLinkRepo:
+		statusMsg := m.statusText
+		if statusMsg == "" {
+			statusMsg = fmt.Sprintf("%d GitHub deposu listelendi. [Enter] Bağla, [u] Manuel URL, [Esc] İptal.", len(m.linkRepos))
+		}
+		sb.WriteString(activeBox.Width(statusBoxWidth).Render(wrapVisual(statusMsg, statusInnerWidth)) + "\n")
 	default:
 		spinnerView := ""
 		if m.mode == modeActionBusy || m.isScanning {
 			spinnerView = m.spinner.View() + " "
 		}
-		sb.WriteString(boxBorder.Render(spinnerView+m.statusText) + "\n")
+		sb.WriteString(boxBorder.Width(statusBoxWidth).Render(wrapVisual(spinnerView+m.statusText, statusInnerWidth)) + "\n")
 	}
 
-	if m.mode == modeSelectMissingRepos {
+	switch m.mode {
+	case modeSelectMissingRepos:
 		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [Space] Select  [a] Toggle All  [Enter] Clone Selected  [Esc] Cancel"))
-	} else {
-		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [p] Push  [l] Pull  [m] Clone Missing  [c] Create on GitHub  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit"))
+	case modeSelectLinkRepo:
+		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [Enter] Link Repo  [u] Custom URL  [Esc] Cancel"))
+	case modeDirtyPullChoice:
+		sb.WriteString(subtleStyle.Render("[1] Stash + Pull (--autostash)  [2] Sync to GitHub Latest (stash backup)  [Esc] Cancel"))
+	case modeConfirmSyncRemote:
+		sb.WriteString(subtleStyle.Render("[Enter / y] Confirm Sync from GitHub  [Esc / n] Cancel"))
+	default:
+		sb.WriteString(subtleStyle.Render("[↑/↓] Nav  [o] Link  [p] Push  [l] Pull  [L] Sync  [m] Clone  [c] Create  [g] Secrets  [i] Init  [s] Rescan  [d] Dir  [t] Token  [q] Quit"))
 	}
 	return sb.String()
 }
@@ -1340,18 +1835,23 @@ func (m Model) renderProjectDetails(width int) string {
 
 	switch {
 	case proj.GitHubExists != nil && !*proj.GitHubExists:
-		sb.WriteString(warnStyle.Render("GitHub: ❌ REPOSITORY NOT FOUND ON GITHUB (Deleted or not created)") + "\n")
-		sb.WriteString(infoStyle.Render("  💡 Press 'c' to create repo on GitHub and push code!") + "\n")
+		sb.WriteString(warnStyle.Render("GitHub: ❌ REPOSITORY NOT FOUND WITH THIS NAME") + "\n")
+		sb.WriteString(infoStyle.Render("  💡 Press 'o' to link an existing GitHub repo, or 'c' to create a new one!") + "\n")
 	case proj.GitHubExists != nil && *proj.GitHubExists:
 		verifiedText := "GitHub: ✔ Repository verified on GitHub"
 		if proj.IsRemoteEmpty {
 			verifiedText += " (empty remote)"
 		}
 		sb.WriteString(successStyle.Render(verifiedText) + "\n")
+		if !proj.IsGitRepo || !proj.HasRemote {
+			sb.WriteString(infoStyle.Render("  💡 Press 'o' to link repo, 'p' to link & push, or 'L' to sync from GitHub!") + "\n")
+		}
 	case proj.GitHubMatchStatus == models.MatchDifferentRemote && proj.HasRemote:
 		sb.WriteString(subtleStyle.Render("Remote: Non-GitHub or external owner remote") + "\n")
 	case proj.HasRemote:
 		sb.WriteString(subtleStyle.Render("GitHub: ❓ Status unverified (Press 's' to refresh check)") + "\n")
+	default:
+		sb.WriteString(infoStyle.Render("  💡 Press 'o' to link to an existing GitHub repo, or 'c' to create new!") + "\n")
 	}
 
 	if len(proj.SensitiveFilesFound) > 0 {
@@ -1470,6 +1970,10 @@ func (m *Model) ensureProjectVisible() {
 
 func (m *Model) ensureMissingVisible() {
 	m.missingScrollOffset = clampScroll(m.missingCursorIndex, m.missingScrollOffset, m.getMissingVisibleCount(), len(m.missingRepos))
+}
+
+func (m *Model) ensureLinkVisible() {
+	m.linkScrollOffset = clampScroll(m.linkCursorIndex, m.linkScrollOffset, m.getMissingVisibleCount(), len(m.linkRepos))
 }
 
 func clampScroll(cursor, offset, maxVisible, total int) int {
@@ -1618,6 +2122,114 @@ func (m Model) renderMissingRepoSelector(width int) string {
 	if len(m.missingRepos) > maxVisible {
 		sb.WriteString(subtleStyle.Render(fmt.Sprintf("  --- Showing %d-%d of %d repositories (use [↑/↓] or [j/k] to scroll) ---",
 			scrollOffset+1, end, len(m.missingRepos))) + "\n")
+	}
+	return activeBox.Width(width).Render(sb.String())
+}
+
+func normalizeRepoMatchKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func repoMatchScore(repo models.RemoteRepo, proj *models.Project) int {
+	if proj == nil {
+		return 0
+	}
+	rName := strings.ToLower(strings.TrimSpace(repo.Name))
+	pName := strings.ToLower(strings.TrimSpace(proj.Name))
+	pRepo := strings.ToLower(strings.TrimSpace(proj.GitHubRepo))
+
+	if rName == pName || (pRepo != "" && rName == pRepo) {
+		return 3
+	}
+	rNorm := normalizeRepoMatchKey(rName)
+	pNorm := normalizeRepoMatchKey(pName)
+	if rNorm != "" && rNorm == pNorm {
+		return 2
+	}
+	if rNorm != "" && pNorm != "" && (strings.Contains(rNorm, pNorm) || strings.Contains(pNorm, rNorm)) {
+		return 1
+	}
+	return 0
+}
+
+func sortReposForProject(repos []models.RemoteRepo, proj *models.Project) []models.RemoteRepo {
+	out := append([]models.RemoteRepo(nil), repos...)
+	sort.SliceStable(out, func(i, j int) bool {
+		si := repoMatchScore(out[i], proj)
+		sj := repoMatchScore(out[j], proj)
+		if si != sj {
+			return si > sj
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+func (m Model) renderLinkRepoSelector(width int) string {
+	var sb strings.Builder
+	projName := "Project"
+	proj := m.getSelectedProject()
+	if proj != nil {
+		projName = proj.Name
+	}
+
+	sb.WriteString(titleStyle.Render(fmt.Sprintf("🔗 LINK '%s' TO EXISTING GITHUB REPOSITORY", projName)) + "\n")
+	sb.WriteString(subtleStyle.Render("Yerel dosyalarınız korunur. Depoyu seçip [Enter] basın veya özel URL için [u] tuşuna basın.") + "\n\n")
+
+	if len(m.linkRepos) == 0 {
+		sb.WriteString(subtleStyle.Render("Gösterilecek GitHub deposu bulunamadı.") + "\n")
+		return activeBox.Width(width).Render(sb.String())
+	}
+
+	maxVisible := m.getMissingVisibleCount()
+	scrollOffset := clampScroll(m.linkCursorIndex, m.linkScrollOffset, maxVisible, len(m.linkRepos))
+	end := minInt(len(m.linkRepos), scrollOffset+maxVisible)
+	urlMaxLen := maxInt(15, width-52)
+	rowWidth := maxInt(20, width-4)
+
+	for i := scrollOffset; i < end; i++ {
+		r := m.linkRepos[i]
+
+		visibility, visCol := padRight("Public", 7), subtleStyle
+		if r.Private {
+			visibility, visCol = padRight("Private", 7), dangerTextStyle
+		}
+
+		matchTag := ""
+		if repoMatchScore(r, proj) >= 2 {
+			matchTag = successStyle.Render("[MATCH] ")
+		}
+
+		isCursor := i == m.linkCursorIndex
+		cursor := "  "
+		if isCursor {
+			cursor = "▸ "
+		}
+
+		line := fmt.Sprintf("%s%s%s [%s] %s",
+			cursor,
+			matchTag,
+			padRight(truncate(r.Name, 22), 22),
+			visCol.Render(visibility),
+			subtleStyle.Render(truncate(r.CloneURL, urlMaxLen)),
+		)
+		if isCursor {
+			sb.WriteString(selectedStyle.Width(rowWidth).Render(line) + "\n")
+		} else {
+			sb.WriteString(normalStyle.Width(rowWidth).Render(line) + "\n")
+		}
+	}
+
+	if len(m.linkRepos) > maxVisible {
+		sb.WriteString(subtleStyle.Render(fmt.Sprintf("  --- Showing %d-%d of %d repositories (use [↑/↓] or [j/k] to scroll) ---",
+			scrollOffset+1, end, len(m.linkRepos))) + "\n")
 	}
 	return activeBox.Width(width).Render(sb.String())
 }

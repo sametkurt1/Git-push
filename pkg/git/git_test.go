@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -161,6 +162,15 @@ func TestValidateRepoAndBinary(t *testing.T) {
 	badSvc := NewService("nonexistent-git-binary-xyz")
 	if _, err := badSvc.ValidateGitBinary(); !errors.Is(err, ErrGitNotFound) {
 		t.Fatalf("expected ErrGitNotFound, got %v", err)
+	}
+
+	foreignPath := `C:\Program Files\Git\cmd\git.exe`
+	if runtime.GOOS == "windows" {
+		foreignPath = `/usr/bin/git`
+	}
+	foreignSvc := NewService(foreignPath)
+	if _, err := foreignSvc.ValidateGitBinary(); err != nil {
+		t.Fatalf("expected foreign OS git path %q to fall back to system git, got %v", foreignPath, err)
 	}
 
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
@@ -608,5 +618,197 @@ func TestDetectTechStack_FlutterVsDart(t *testing.T) {
 	}
 	if got := svc.DetectTechStack(dartDir); got != models.StackDart {
 		t.Errorf("expected StackDart, got %v", got)
+	}
+}
+
+func TestConnectExistingRemote_PreservesLocalChangesAndEnablesPush(t *testing.T) {
+	svc := NewService("")
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bareDir := filepath.Join(root, "remote.git")
+	if _, _, err := svc.Exec(ctx, root, []string{"init", "--bare", "-b", "main", bareDir}, nil); err != nil {
+		t.Fatalf("bare init failed: %v", err)
+	}
+
+	seedDir := filepath.Join(root, "seed")
+	setupTestRepoWithIdentity(t, svc, seedDir)
+	if err := svc.AddRemote(ctx, seedDir, "origin", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StageCommitAndPush(ctx, seedDir, "origin", "initial remote commit", "", "", nil); err != nil {
+		t.Fatalf("seed push failed: %v", err)
+	}
+
+	copiedDir := filepath.Join(root, "copied-project")
+	if err := os.MkdirAll(copiedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copiedDir, "README.md"), []byte("v2 local edit\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copiedDir, "linux.sh"), []byte("#!/bin/sh\necho hi\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.ConnectExistingRemote(ctx, copiedDir, bareDir, "main", "", "")
+	if err != nil {
+		t.Fatalf("ConnectExistingRemote failed: %v", err)
+	}
+	if res.Branch != "main" || res.RemoteEmpty || res.DiffCount != 2 {
+		t.Fatalf("unexpected connect result: %+v", res)
+	}
+
+	readmeData, err := os.ReadFile(filepath.Join(copiedDir, "README.md"))
+	if err != nil || string(readmeData) != "v2 local edit\n" {
+		t.Fatalf("local README.md was altered: got %q err=%v", string(readmeData), err)
+	}
+
+	_, _, _ = svc.Exec(ctx, copiedDir, []string{"config", "user.name", "Test User"}, nil)
+	_, _, _ = svc.Exec(ctx, copiedDir, []string{"config", "user.email", "test@example.com"}, nil)
+	if err := svc.StageCommitAndPush(ctx, copiedDir, "origin", "push local edits", "", "", nil); err != nil {
+		t.Fatalf("StageCommitAndPush after ConnectExistingRemote failed: %v", err)
+	}
+
+	verifyDir := filepath.Join(root, "verify")
+	if err := svc.Clone(ctx, bareDir, verifyDir, "", "", nil); err != nil {
+		t.Fatalf("verify clone failed: %v", err)
+	}
+	gotLinux, err := os.ReadFile(filepath.Join(verifyDir, "linux.sh"))
+	if err != nil || !strings.Contains(string(gotLinux), "echo hi") {
+		t.Fatalf("remote did not receive linux.sh: got %q err=%v", string(gotLinux), err)
+	}
+}
+
+func TestPullWithAutoStash_PreservesLocalWorkWhilePullingRemote(t *testing.T) {
+	svc := NewService("")
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bareDir := filepath.Join(root, "remote.git")
+	if _, _, err := svc.Exec(ctx, root, []string{"init", "--bare", "-b", "main", bareDir}, nil); err != nil {
+		t.Fatalf("bare init failed: %v", err)
+	}
+
+	repoA := filepath.Join(root, "repoA")
+	setupTestRepoWithIdentity(t, svc, repoA)
+	if err := svc.AddRemote(ctx, repoA, "origin", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "base.txt"), []byte("v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StageCommitAndPush(ctx, repoA, "origin", "base", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	repoB := filepath.Join(root, "repoB")
+	if err := svc.Clone(ctx, bareDir, repoB, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = svc.Exec(ctx, repoB, []string{"config", "user.name", "User B"}, nil)
+	_, _, _ = svc.Exec(ctx, repoB, []string{"config", "user.email", "b@example.com"}, nil)
+	if err := os.WriteFile(filepath.Join(repoB, "remote-only.txt"), []byte("from B\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StageCommitAndPush(ctx, repoB, "origin", "add remote-only", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty tracked edit in repoA (different file than repoB touched)
+	if err := os.WriteFile(filepath.Join(repoA, "base.txt"), []byte("local dirty edit\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.PullWithAutoStash(ctx, repoA, "origin", "", "", nil); err != nil {
+		t.Fatalf("PullWithAutoStash failed: %v", err)
+	}
+
+	gotRemote, err := os.ReadFile(filepath.Join(repoA, "remote-only.txt"))
+	if err != nil || string(gotRemote) != "from B\n" {
+		t.Fatalf("expected remote-only.txt to be pulled, got %q err=%v", string(gotRemote), err)
+	}
+	gotLocal, err := os.ReadFile(filepath.Join(repoA, "base.txt"))
+	if err != nil || string(gotLocal) != "local dirty edit\n" {
+		t.Fatalf("expected local dirty edit to be preserved after autostash pull, got %q err=%v", string(gotLocal), err)
+	}
+}
+
+func TestSyncFromRemote_StashesBackupAndPullsLatest(t *testing.T) {
+	svc := NewService("")
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bareDir := filepath.Join(root, "remote.git")
+	if _, _, err := svc.Exec(ctx, root, []string{"init", "--bare", "-b", "master", bareDir}, nil); err != nil {
+		t.Fatalf("bare init failed: %v", err)
+	}
+
+	seedDir := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = svc.Exec(ctx, seedDir, []string{"init"}, nil)
+	_, _, _ = svc.Exec(ctx, seedDir, []string{"branch", "-M", "master"}, nil)
+	_, _, _ = svc.Exec(ctx, seedDir, []string{"config", "user.name", "Test User"}, nil)
+	_, _, _ = svc.Exec(ctx, seedDir, []string{"config", "user.email", "test@example.com"}, nil)
+	if err := svc.AddRemote(ctx, seedDir, "origin", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "app.js"), []byte("latest-from-github\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StageCommitAndPush(ctx, seedDir, "origin", "latest on github", "", "", nil); err != nil {
+		t.Fatalf("seed push failed: %v", err)
+	}
+
+	localDir := filepath.Join(root, "backup-folder")
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "app.js"), []byte("older-local-backup\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "local-note.txt"), []byte("keep in stash\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.ConnectExistingRemote(ctx, localDir, bareDir, "", "", ""); err != nil {
+		t.Fatalf("ConnectExistingRemote failed: %v", err)
+	}
+
+	syncRes, err := svc.SyncFromRemote(ctx, localDir, "origin", "", "", "")
+	if err != nil {
+		t.Fatalf("SyncFromRemote failed: %v", err)
+	}
+	if syncRes.Branch != "master" || !syncRes.Stashed {
+		t.Fatalf("unexpected syncRes: %+v", syncRes)
+	}
+
+	gotApp, err := os.ReadFile(filepath.Join(localDir, "app.js"))
+	if err != nil || string(gotApp) != "latest-from-github\n" {
+		t.Fatalf("expected latest-from-github, got %q err=%v", string(gotApp), err)
+	}
+
+	stashOut, _, err := svc.Exec(ctx, localDir, []string{"stash", "list"}, nil)
+	if err != nil || !strings.Contains(stashOut, "auto-backup") {
+		t.Fatalf("expected stash backup entry, got %q err=%v", stashOut, err)
+	}
+}
+
+func TestClone_CleansUpPartialDirOnFailure(t *testing.T) {
+	svc := NewService("")
+	ctx := context.Background()
+	targetDir := filepath.Join(t.TempDir(), "should-not-remain")
+
+	err := svc.Clone(ctx, filepath.Join(t.TempDir(), "nonexistent-source.git"), targetDir, "", "", nil)
+	if err == nil {
+		t.Fatal("expected clone from nonexistent source to fail")
+	}
+	if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected failed clone not to leave behind broken target dir %s", targetDir)
 	}
 }
